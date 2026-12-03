@@ -29,7 +29,7 @@ Windows PowerShell 激活虚拟环境：
 ## 启动
 
 ```bash
-uvicorn app.main:app --host 127.0.0.1 --port 6660 --reload
+uvicorn app.main:app --host 127.0.0.1 --port 6660 --reload --reload-dir app
 ```
 
 服务启动后：
@@ -41,6 +41,9 @@ uvicorn app.main:app --host 127.0.0.1 --port 6660 --reload
 ## 示例接口
 
 - `GET /api/v1/health`：返回服务健康状态。
+- `GET /api/v1/database/health`：通过只读 `SELECT 1` 检查 RAG PostgreSQL 连接。
+
+数据库连接封装在 `app/db/`：`get_db_session` 可作为 FastAPI 依赖注入异步 SQLAlchemy 会话。配置读取项目根目录 `.env` 中的 `RELATIONAL_DB_PROVIDER` 和 `POSTGRES_URL`；当前本地 `.env` 复制自 RAG API，且不会提交到 Git。模块不会自动建表或执行迁移。
 
 ## 语法验证
 
