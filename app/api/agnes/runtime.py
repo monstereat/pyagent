@@ -22,11 +22,11 @@ class LoopContext:
 
     run_id: str
     model: Any
-    store: RunStore
+    _store: RunStore
     tools: ToolRuntime
 
     def emit(self, event_type: str, payload: dict[str, Any] | None = None) -> None:
-        self.store.record_event(self.run_id, event_type, payload)
+        self._store.record_event(self.run_id, event_type, payload)
 
     def checkpoint(
         self,
@@ -35,7 +35,7 @@ class LoopContext:
         event_type: str,
         payload: dict[str, Any] | None = None,
     ) -> None:
-        self.store.save_checkpoint(self.run_id, state, status, event_type, payload)
+        self._store.save_checkpoint(self.run_id, state, status, event_type, payload)
 
     def execute_tool(
         self,
@@ -254,7 +254,7 @@ class AgnesCore:
         context = LoopContext(
             run_id=run_id,
             model=model,
-            store=self.store,
+            _store=self.store,
             tools=self.tools,
         )
 
