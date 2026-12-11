@@ -43,10 +43,6 @@ class PiRunResponse(BaseModel):
     session: dict[str, Any]
 
 
-class CompactRequest(BaseModel):
-    keep_latest_user_turn: bool = True
-
-
 def _open_existing_session(session_id: str) -> SessionStore:
     if not SessionStore.exists(session_id):
         raise HTTPException(status_code=404, detail="Session 不存在")
@@ -125,10 +121,7 @@ def branch_session(session_id: str, req: PiBranchRequest) -> dict[str, Any]:
 
 
 @router.post("/sessions/{session_id}/compact", summary="摘要旧历史并保留最近一轮")
-async def compact_session(
-    session_id: str,
-    _: CompactRequest,
-) -> dict[str, Any]:
+async def compact_session(session_id: str) -> dict[str, Any]:
     session = _open_existing_session(session_id)
     branch = session.get_branch()
     user_entries = [
