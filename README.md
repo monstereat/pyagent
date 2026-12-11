@@ -8,6 +8,7 @@
 - `langgraph`：状态化图工作流运行时。
 - `deepagents`：基于 LangChain 和 LangGraph 的 Agent harness。
 - Pi Harness Demo：用 Python 教学复现 Pi 的 Agent Loop、工具生命周期、Session Tree、Compaction、Skills 和 Extensions。说明见 app/api/pi/README.md；这是架构学习 Demo，不是官方 Pi SDK。
+- Agnes Harness Demo：用 Python 教学复现 Host/Core/Loop 边界、Tool Runtime、审批和可恢复 Workflow。说明见 app/api/agnes/README.md；这是架构学习 Demo，不是官方 AGH SDK。
 
 模型示例统一使用 DeepSeek，配置项目根目录 `.env` 中的 `DEEPSEEK_API_KEY`，并可选设置 `DEEPSEEK_BASE_URL` 和 `DEEPSEEK_MODEL`。
 人机协同示例只演示 LangGraph 中断与恢复，不调用模型。
