@@ -48,4 +48,4 @@ FastAPI、AI 框架与 RAG PostgreSQL 接入，以及主流 Agent Harness 架构
 - `.venv` 内 SQLAlchemy 2.1.9、asyncpg 0.32.0 已安装，`pip check` 无依赖冲突。
 - 本地 HTTP 冒烟检查通过：健康检查、`/api/v1/main`、`/api/v1/database/health` 和 `/docs` 均返回 200；数据库检查执行 `SELECT 1`。
 - RAG 开发 PostgreSQL 容器使用已有数据卷启动；未执行迁移或改表。
-- 2026-12-12：在隔离 Python 环境中验证 DSH Demo 核心运行逻辑：插件依赖装配、Agent API 与 AgentLoop 驱动器注册、Session 事件追加、审批通过和拒绝两条恢复路径均通过。尚未在目标仓库环境执行完整 compileall、应用导入、OpenAPI 路由或 HTTP 冒烟验证。
+- 2026-12-12：在隔离 Python 环境中验证 DSH Demo 核心运行逻辑：插件依赖装配、Agent API 与 AgentLoop 驱动器注册、Session 事件追加、审批通过和拒绝两条恢复路径均通过；使用 FastAPI TestClient 验证 plugins / run / approval / session 四个接口均返回 200。尚未在目标仓库环境执行完整 compileall、应用导入、OpenAPI 路由或 HTTP 冒烟验证。
