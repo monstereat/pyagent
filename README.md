@@ -8,6 +8,7 @@
 - `langgraph`：状态化图工作流运行时。
 - `deepagents`：基于 LangChain 和 LangGraph 的 Agent harness。
 - Pi Harness Demo：用 Python 教学复现 Pi 的 Agent Loop、工具生命周期、Session Tree、Compaction、Skills 和 Extensions。说明见 app/api/pi/README.md；这是架构学习 Demo，不是官方 Pi SDK。
+- Agnes Harness Demo：用 Python 教学复现 Host/Core/Loop 边界、Tool Runtime、审批和可恢复 Workflow。说明见 app/api/agnes/README.md；这是架构学习 Demo，不是官方 AGH SDK。
 
 模型示例统一使用 DeepSeek，配置项目根目录 `.env` 中的 `DEEPSEEK_API_KEY`，并可选设置 `DEEPSEEK_BASE_URL` 和 `DEEPSEEK_MODEL`。
 人机协同示例只演示 LangGraph 中断与恢复，不调用模型。
@@ -51,6 +52,10 @@ uvicorn app.main:app --host 127.0.0.1 --port 6660 --reload --reload-dir app
 - `GET /api/v1/pi/sessions/{session_id}`：查看 Pi Session Tree 和当前 active branch。
 - `POST /api/v1/pi/sessions/{session_id}/branch`：从历史 entry 切换分支。
 - `POST /api/v1/pi/sessions/{session_id}/compact`：摘要较早的历史并保留最近一轮。
+- `POST /api/v1/agnes/run`：运行 Agnes Harness 的可插拔 Workflow Loop Demo；审批、恢复和架构说明见 app/api/agnes/README.md。
+- `POST /api/v1/agnes/runs/{run_id}/approve`：审批写工具调用并恢复执行。
+- `GET /api/v1/agnes/runs/{run_id}`：查看 Run 状态、Checkpoint 和事件轨迹。
+- `POST /api/v1/agnes/runs/{run_id}/resume`：从持久化 Checkpoint 恢复运行。
 - `POST /api/v1/langchain/lesson/workflow/run`：运行固定工作流。
 - `POST /api/v1/langchain/lesson/routing/run`：运行意图路由。
 - `POST /api/v1/langchain/lesson/routing-methods/rules/run`：关键词规则路由。
