@@ -2,6 +2,8 @@
 
 本目录用 Python 教学复现 Agnes Harness（AGH）最值得学习的架构边界。它不是官方 AGH SDK，也不是 TypeScript 源码移植；Demo 沿用 PyAgent 已有的 FastAPI + LangChain + DeepSeek 环境，只复现最重要的运行时思想。
 
+> 安全提示：审批接口没有用户身份认证，只适合本机学习环境。不要将服务暴露到公网，也不要直接接入真实业务写工具。
+
 ## 1. 先建立正确的心智模型
 
 AGH 不只是“模型 + 工具 + Agent Loop”。它把业务执行、运行时控制和能力装配拆开：
