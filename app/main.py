@@ -45,6 +45,7 @@ app = FastAPI(
         {"name": "04-反思自检", "description": "生成内容后评审并按反馈迭代。"},
         {"name": "05-多智能体协作", "description": "由协调 Agent 将任务分派给专职子 Agent。"},
         {"name": "06-人机协同断点", "description": "演示人工审批中断与恢复流程。"},
+        {"name": "07-用户主动暂停任务", "description": "用可点击页面演示步骤边界暂停、进度保存与恢复。"},
         {
             "name": "Pi Harness 学习 Demo",
             "description": "用 Python 教学复现 Pi 的 Agent Loop、Session Tree、Compaction、Skills 和 Extensions。",

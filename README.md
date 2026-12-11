@@ -65,6 +65,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 6660 --reload --reload-dir app
 - `POST /api/v1/langchain/lesson/reflection/run`：运行生成与反思。
 - `POST /api/v1/langchain/lesson/multi-agent/run`：运行多智能体协作。
 - `POST /api/v1/langchain/lesson/hitl/start` 和 `/resume`：启动与恢复人工审批流程。
+- `GET /api/v1/langchain/lesson/task-pause/demo`：打开可点击的任务暂停演示；接口与限制见 [任务暂停说明](app/api/langchain/lesson/07_task_pause/README.md)。
 
 数据库连接封装在 `app/db/`：`get_db_session` 可作为 FastAPI 依赖注入异步 SQLAlchemy 会话。配置读取项目根目录 `.env` 中的 `RELATIONAL_DB_PROVIDER` 和 `POSTGRES_URL`；当前本地 `.env` 复制自 RAG API，且不会提交到 Git。模块不会自动建表或执行迁移。
 

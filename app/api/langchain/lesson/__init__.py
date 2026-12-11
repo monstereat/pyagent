@@ -15,6 +15,7 @@ _LESSON_MODULES = (
     "04_reflection",
     "05_multi_agent",
     "06_human_in_the_loop",
+    "07_task_pause",
 )
 
 for module_name in _LESSON_MODULES:

@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>任务暂停实验室 · PyAgent</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header>
+      <div class="eyebrow">PyAgent · Lesson 07 · 业务难点</div>
+      <h1>让长任务停在<br>可继续的位置。</h1>
+      <p class="lead">
+        点击输入框右下角或操作区的「暂停」，任务会在当前步骤结束后停下。
+        刷新页面后，仍可用任务 ID 取回进度并继续。
+      </p>
+    </header>
+
+    <div class="grid">
+      <section class="panel panel-pad" aria-labelledby="task-title">
+        <div class="section-head">
+          <h2 id="task-title">任务输入</h2>
+          <span class="meta">模拟长任务 · 无模型调用</span>
+        </div>
+
+        <label class="field-label" for="task-input">要处理的任务</label>
+        <div class="composer">
+          <textarea
+            id="task-input"
+            maxlength="200"
+            placeholder="例如：整理本周的技术调研记录"
+          >整理本周的技术调研记录</textarea>
+          <div class="composer-foot">
+            <span class="composer-hint">任务启动后可随时请求暂停</span>
+            <button
+              id="composer-pause"
+              class="small-pause"
+              type="button"
+              aria-label="从输入框暂停任务"
+              disabled
+            >Ⅱ&nbsp; 暂停</button>
+          </div>
+        </div>
+
+        <div class="controls">
+          <button id="start" class="primary" type="button">开始新任务</button>
+          <button id="toolbar-pause" class="secondary" type="button" disabled>暂停任务</button>
+          <button id="resume" class="secondary" type="button" disabled>继续任务</button>
+          <span class="controls-note">每步约 1.4 秒，共 8 步</span>
+        </div>
+
+        <p id="error" class="error" role="alert"></p>
+        <p id="file-notice" class="file-notice" hidden>
+          当前是直接打开的 HTML 文件，无法调用后端。请先运行
+          <code>make dev</code>，再
+          <a href="http://127.0.0.1:6660/api/v1/langchain/lesson/task-pause/demo">打开可操作的演示页</a>。
+        </p>
+      </section>
+
+      <aside class="panel panel-pad" aria-labelledby="status-title">
+        <div class="status-top">
+          <div class="section-head section-head--compact">
+            <h2 id="status-title">执行状态</h2>
+          </div>
+          <span id="badge" class="badge" data-status="idle" role="status" aria-live="polite">
+            未开始
+          </span>
+        </div>
+
+        <div id="count" class="big-number">
+          <span id="completed-steps">0</span>
+          <small id="total-steps">/ 8</small>
+        </div>
+        <div
+          id="progress"
+          class="progress-track"
+          role="progressbar"
+          aria-label="任务完成进度"
+          aria-valuemin="0"
+          aria-valuemax="8"
+          aria-valuenow="0"
+        >
+          <div id="progress-fill" class="progress-fill"></div>
+        </div>
+        <p id="status-note" class="status-note">启动任务后，进度会在这里更新。</p>
+        <div class="id-box">
+          <span>THREAD ID</span>
+          <code id="thread-id">尚未创建</code>
+        </div>
+      </aside>
+    </div>
+
+    <section class="panel panel-pad history" aria-labelledby="history-title">
+      <div class="section-head">
+        <h2 id="history-title">事件记录</h2>
+        <span class="meta">展示实际状态变化</span>
+      </div>
+      <ol id="events">
+        <li>等待启动任务</li>
+      </ol>
+    </section>
+
+    <p class="footnote">
+      教学说明：这是单进程、单服务实例的模拟执行器。暂停请求会在步骤边界生效；
+      正在运行的步骤不会被强行中断。状态保存在项目 .tmp 目录，服务重启后可继续未完成任务。
+    </p>
+  </main>
+</body>
+</html>
