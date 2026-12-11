@@ -18,6 +18,8 @@ FastAPI、AI 框架与 RAG PostgreSQL 接入。
 - 新增 `/api/v1/langchain/lesson/react/run`，通过 LangGraph 节点与条件边实现独立 ReAct 工具循环。
 - 新增 `02_routing_methods.py`，并列提供规则匹配、LLM 分类后 Python 分支、LangGraph 条件边三种路由示例；原 `02_routing.py` 保持不变。
 - 新增 `app/api/deepagents/` 学习模块，提供核心机制、技能、记忆、审批、持久化、沙箱和异步子 Agent 示例。
+- 新增 `app/api/pi/` 学习模块，以 Python 教学复现 Pi 的 Agent Loop、流式事件、并行工具执行、JSONL Session Tree、分支、Compaction、Skills 和 Extensions；不引入 Pi 的 TypeScript 运行时依赖。
+- 新增 `/api/v1/pi/run`、Session 查看/分支/压缩接口，并在主应用和项目 README 中挂载说明。
 
 ## 进行中
 
@@ -33,6 +35,7 @@ FastAPI、AI 框架与 RAG PostgreSQL 接入。
 
 ## 最近验证
 
+- 2026-12-11：Pi 模块的 session/resources/tools/extensions/runtime/demo、模块入口及 app/main.py 共 7 个 Python 文件通过独立语法编译检查；未执行应用导入、HTTP 冒烟或真实模型请求。
 - 2026-12-11 22:05：`compileall`、应用导入及运行中 6660 `/openapi.json` 检查通过；DeepAgents 8 个、routing methods 3 个、ReAct 2 个路由已挂载，未调用模型或沙箱。
 - 2026-12-11 19:42：`compileall` 通过，应用 OpenAPI 含新 routing methods 的 3 个接口；未发起真实模型请求。
 - 2026-12-11 18:21：新增 LangGraph ReAct 图可编译，DeepSeek 工具绑定和服务端 OpenAPI 路由确认通过；未发起真实模型请求。

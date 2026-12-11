@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from app.api.database import router as database_router
 from app.api.deepagents import router as deepagents_router
 from app.api.langchain.lesson import react_router, router as lesson_router
+from app.api.pi import router as pi_router
 from app.api.routes import router as api_router
 from app.db import dispose_database
 
@@ -17,11 +18,12 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     finally:
         await dispose_database()
 
+
 app = FastAPI(
     title="PyAgent API",
     description=(
         "PyAgent 后端 API，提供系统与数据库健康检查、DeepSeek 驱动的 ReAct Agent，"
-        "以及 LangGraph 工作流示例。交互式接口文档可在 `/docs` 查看。"
+        "以及 LangGraph、DeepAgents 和 Pi Harness 架构学习示例。交互式接口文档可在 /docs 查看。"
     ),
     version="0.1.0",
     openapi_tags=[
@@ -42,6 +44,10 @@ app = FastAPI(
         {"name": "04-反思自检", "description": "生成内容后评审并按反馈迭代。"},
         {"name": "05-多智能体协作", "description": "由协调 Agent 将任务分派给专职子 Agent。"},
         {"name": "06-人机协同断点", "description": "演示人工审批中断与恢复流程。"},
+        {
+            "name": "Pi Harness 学习 Demo",
+            "description": "用 Python 教学复现 Pi 的 Agent Loop、Session Tree、Compaction、Skills 和 Extensions。",
+        },
     ],
     lifespan=lifespan,
 )
@@ -51,3 +57,4 @@ app.include_router(database_router)
 app.include_router(deepagents_router)
 app.include_router(lesson_router)
 app.include_router(react_router)
+app.include_router(pi_router)
