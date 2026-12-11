@@ -63,8 +63,7 @@ class FakeLLM:
             }
 
         return {
-            "content": "销售分析已经完成，报告已写入本地学习目录。" +
-            write_result["content"],
+            "content": "销售分析已经完成，报告已写入本地学习目录。" + write_result["content"],
             "tool_calls": [],
         }
 
@@ -160,26 +159,42 @@ class AgentLoop:
 
 
 class AgentRegistry:
-    """Public Agent-facing API; the loop is an injected implementation."""
+    """Public Agent-facing service; a driver plugin supplies the loop implementation."""
 
     def __init__(
         self,
         sessions: SessionStore,
-        loop: AgentLoop,
         approvals: OneShotApproval,
         events: Any,
     ) -> None:
         self.sessions = sessions
-        self.loop = loop
         self.approvals = approvals
         self.events = events
+        self._loop: AgentLoop | None = None
+
+    def register_loop(self, loop: AgentLoop):
+        if self._loop is not None:
+            raise RuntimeError("AgentLoop driver 已经注册")
+
+        self._loop = loop
+
+        def dispose() -> None:
+            if self._loop is loop:
+                self._loop = None
+
+        return dispose
+
+    def _driver(self) -> AgentLoop:
+        if self._loop is None:
+            raise RuntimeError("没有可用的 AgentLoop driver")
+        return self._loop
 
     async def run(self, query: str) -> dict[str, Any]:
         session = self.sessions.create()
         session.append("turn/start", {"source": "user"})
         session.append("user/message", {"content": query})
         self.events.emit("agent/created", {"session_id": session.session_id})
-        return await self.loop.run(session)
+        return await self._driver().run(session)
 
     async def approve(self, session_id: str, approve: bool) -> dict[str, Any]:
         session = self.sessions.open(session_id)
@@ -204,7 +219,7 @@ class AgentRegistry:
                 "is_error": True,
             })
 
-        return await self.loop.run(session)
+        return await self._driver().run(session)
 
     def inspect(self, session_id: str) -> dict[str, Any]:
         return self.sessions.open(session_id).to_dict()
@@ -313,9 +328,26 @@ class ToolMetricsPlugin:
         ctx.provide("tool_metrics", metrics)
 
 
-class AgentPlugin:
-    name = "agent-and-loop"
-    requires = ("sessions", "llm", "tools", "tool_runtime", "approval")
+class AgentApiPlugin:
+    """Provides the public Agent Registry, without choosing a driver."""
+
+    name = "agent-api"
+    requires = ("sessions", "approval")
+
+    def apply(self, ctx: PluginContext) -> None:
+        agents = AgentRegistry(
+            sessions=ctx.require("sessions"),
+            approvals=ctx.require("approval"),
+            events=ctx.events,
+        )
+        ctx.provide("agents", agents)
+
+
+class AgentLoopPlugin:
+    """Provides the default loop implementation to the Agent Registry."""
+
+    name = "agent-loop-driver"
+    requires = ("agents", "llm", "tools", "tool_runtime")
 
     def apply(self, ctx: PluginContext) -> None:
         loop = AgentLoop(
@@ -324,13 +356,8 @@ class AgentPlugin:
             tool_runtime=ctx.require("tool_runtime"),
             events=ctx.events,
         )
-        agents = AgentRegistry(
-            sessions=ctx.require("sessions"),
-            loop=loop,
-            approvals=ctx.require("approval"),
-            events=ctx.events,
-        )
-        ctx.provide("agents", agents)
+        agents: AgentRegistry = ctx.require("agents")
+        ctx.effect(agents.register_loop(loop))
 
 
 class HarnessRuntime:
@@ -353,7 +380,8 @@ def build_runtime() -> HarnessRuntime:
 
     # Deliberately shuffled: PluginManager resolves dependencies from services.
     manager.mount([
-        AgentPlugin(),
+        AgentLoopPlugin(),
+        AgentApiPlugin(),
         ApprovalPlugin(),
         ToolMetricsPlugin(),
         ToolsPlugin(),
