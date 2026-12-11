@@ -247,7 +247,8 @@ class AgnesCore:
             state["status"] = "running"
             self.store.save_checkpoint(run_id, state, "running", "approval_recovered")
 
-        if model is None:
+        # Only the drafting stage needs a model; approval recovery and tool dispatch do not.
+        if model is None and state["index"] == 1:
             model = self.model_factory()
         loop_info = state["loop"]
         driver = self.loops.create(loop_info["id"], loop_info["version"])
@@ -282,7 +283,6 @@ class AgnesCore:
         if record["status"] != "waiting_approval" or not pending:
             raise ValueError("这个 Run 当前没有待审批的工具调用")
 
-        model = self.model_factory() if approve else None
         verdict = "approved" if approve else "rejected"
         self.store.set_decision(run_id, pending["invocation_id"], verdict)
 
@@ -296,7 +296,7 @@ class AgnesCore:
         self.store.save_checkpoint(run_id, state, "running", "approval_accepted", {
             "invocation_id": pending["invocation_id"],
         })
-        return await self.advance(run_id, model=model)
+        return await self.advance(run_id)
 
     async def resume(self, run_id: str) -> dict[str, Any]:
         record = self.store.get_run(run_id)
@@ -304,12 +304,16 @@ class AgnesCore:
             raise KeyError(f"Run 不存在：{run_id}")
         if record["status"] not in {"failed", "running", "waiting_approval"}:
             raise ValueError("只有运行中、失败或待审批的 Run 可以恢复")
-        model = self.model_factory()
         state = record["state"]
+        if record["status"] == "waiting_approval":
+            pending = state.get("pending_tool_call")
+            verdict = self.store.get_decision(pending["invocation_id"]) if pending else None
+            if verdict is None:
+                raise ValueError("该 Run 正在等待审批，请先提交 approve 或 reject")
         state["status"] = "running"
         state.pop("error", None)
         self.store.save_checkpoint(run_id, state, "running", "resume_requested")
-        return await self.advance(run_id, model=model)
+        return await self.advance(run_id)
 
 
 class AgnesHost:
