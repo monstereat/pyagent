@@ -36,23 +36,19 @@ DSH 的重点不是“内置了多少工具”，而是：
       |-- ctx.agents    -> Agent Registry
       |-- ctx.approval  -> Approval Provider
          |
-         v
-    Agent API / Agent Registry
-         |
-         v
-    AgentLoop
-      |-- 读取 Session 投影
-      |-- 请求模型
-      |-- 处理 Tool Calls
-      |-- 通过 Tool Runtime 执行
-      |-- 追加 Tool Result
-      |-- 继续请求模型
-         |
-         +----------------------+
-                                |
-                                v
-                        Append-only Session Log
-                        JSONL events -> messages projection
+         +-------------------------------+
+         |                               |
+    Agent API Plugin              AgentLoop Plugin
+    提供 ctx.agents                注册默认执行驱动器
+         |                               |
+         +---------------+---------------+
+                         |
+                      AgentLoop
+                         |
+                Model -> Tool -> Model
+                         |
+                Append-only Session Log
+                JSONL events -> messages projection
 
 ## 3. 六个必须掌握的设计
 
@@ -80,17 +76,17 @@ DSH 的重点不是“内置了多少工具”，而是：
 
 插件声明自己需要哪些服务。服务没有就绪时，插件不能提前启动。
 
-本 Demo 用 requires / provide / require 复现这一机制，并故意打乱插件列表顺序，观察 PluginManager 如何根据服务依赖完成装配。
+本 Demo 用 requires / provide / require 模拟这一机制，并故意打乱插件列表顺序，观察 PluginManager 如何根据服务依赖完成装配。这是 Cordis inject / Context 的教学简化，不是官方 API 的逐项移植。
 
 ### 3.3 Agent 与 AgentLoop 分离
 
-- Agent Registry：负责创建、查找和管理 Agent。
-- Agent：对外提供控制接口。
+- Agent Registry：提供创建、查找和管理 Agent 的公共服务接口。
+- AgentLoop Plugin：向 Agent Registry 注册一个执行驱动器。
 - AgentLoop：负责实际的模型请求、工具调用和下一步推进。
 
 为什么要分离：
 
-如果以后把普通对话 Loop 换成 Plan-Execute Loop，或者增加一个专用 Workflow Loop，不应该重写 Agent 的公共管理接口。
+如果以后把默认对话 Loop 换成 Plan-Execute Loop，或者增加一个专用 Workflow Loop，不应该重写 Agent 的公共管理接口。驱动器插件可以替换，Agent API 不需要知道内部如何执行。
 
 ### 3.4 Session Event Log 与 Context Projection
 
@@ -155,25 +151,26 @@ Session 保存已经发生的事件，采用追加记录：
 ## 4. 一次请求的完整过程
 
 1. PluginManager 装配 Model、Tools、Session、Approval 和 Agent 插件。
-2. 用户发起任务，Agent Registry 创建 Session。
-3. AgentLoop 从 Session Log 投影出模型上下文。
-4. FakeLLM 返回 read_sales_data 工具调用。
-5. Tool Runtime 执行只读工具，将结果追加到 Session。
-6. FakeLLM 再提出 write_report 调用。
-7. 前置策略发现这是写操作，暂停执行并要求审批。
-8. 用户批准后，系统只授权这一个 invocation id。
-9. AgentLoop 恢复，Tool Runtime 执行原调用。
-10. 结果追加到 Session，模型继续执行并返回最终答案。
+2. Agent API Plugin 提供 ctx.agents；AgentLoop Plugin 将执行驱动器注册到该服务。
+3. 用户发起任务，Agent Registry 创建 Session。
+4. AgentLoop 从 Session Log 投影出模型上下文。
+5. FakeLLM 返回 read_sales_data 工具调用。
+6. Tool Runtime 执行只读工具，将结果追加到 Session。
+7. FakeLLM 再提出 write_report 调用。
+8. 前置策略发现这是写操作，暂停执行并要求审批。
+9. 用户批准后，系统只授权这一个 invocation id。
+10. AgentLoop 恢复，Tool Runtime 执行原调用。
+11. 结果追加到 Session，模型继续执行并返回最终答案。
 
 ## 5. 文件职责
 
 | 文件 | 职责 | 对应的 DSH 思想 |
 | --- | --- | --- |
 | context.py | Context、Plugin、PluginManager、依赖装配和卸载 | Cordis Plugin / Context / inject / effect |
-| events.py | emit、waterfall 事件分发 | Cordis Event |
+| events.py | emit、异步 waterfall 事件分发 | Cordis Event 的教学简化 |
 | session.py | JSONL 追加日志、消息投影、待执行工具恢复 | Session Event Log |
 | tools.py | Tool Registry、Tool Runtime、一次性审批凭证 | Tool Registry / Execution Pipeline |
-| runtime.py | Provider 插件、Agent Registry、AgentLoop | LLM / Tools / Agent / AgentLoop |
+| runtime.py | Provider 插件、Agent Registry、AgentLoop 驱动器 | LLM / Tools / Agent / AgentLoop |
 | demo.py | FastAPI 接口 | Demo Host |
 | README.md | 架构地图、源码阅读路线和自测 | 学习入口 |
 
@@ -239,7 +236,7 @@ GET /api/v1/deepseek-harness/runs/{session_id}
 | --- | --- | --- | --- | --- |
 | 核心关注 | 精简 Agent Loop、Session Tree、Extensions | 复杂任务规划、Middleware、Backend、Subagents | Host / Core / Loop 边界与可恢复执行 | Everything is a Plugin、服务组合与能力 Seam |
 | 扩展方式 | Tools、Extensions、Skills | Middleware、Backend、Subagents、Skills | Plugin / Provider / Seam | Cordis Plugin / Context / Event |
-| 执行循环 | 模型驱动 Tool Calling | Agent Loop + LangGraph 能力 | 可替换 Loop，由 Core 控制执行 | Agent API 与 AgentLoop 分离 |
+| 执行循环 | 模型驱动 Tool Calling | Agent Loop + LangGraph 能力 | 可替换 Loop，由 Core 控制执行 | Agent API 与 AgentLoop 驱动器分离 |
 | 状态重点 | JSONL Session Tree、Compaction | Graph State / Checkpointer | Event Ledger + Checkpoint | Session Event Log + Context Projection |
 | 最值得学习 | Loop 简洁性与会话分支 | 复杂任务能力封装 | 权限、审批和故障恢复 | 插件生命周期、依赖装配和横向扩展 |
 
@@ -262,9 +259,9 @@ GET /api/v1/deepseek-harness/runs/{session_id}
 - 工具并发调度、取消、沙箱、文件系统守卫和 MCP。
 - Subagent、Agent Teams、Workflow、Web UI、Desktop 和 SDK Server。
 
-本 Demo 的 EventBus 只实现 emit 与 waterfall 两种模式；官方 Cordis 还提供 parallel、serial 和 bail 等分发模式。这里的 Session 与 Tool Pipeline 是教学简化实现，不代表官方协议兼容。
+本 Demo 的 EventBus 只实现 emit 与异步 waterfall 两种模式。它只模拟 Waterfall 的顺序包装和短路思想；为了配合 Python 异步工具执行，这里的 waterfall 使用 async/await，并不等同于 Cordis 的完整事件分发语义。官方 Cordis 还提供 parallel、serial 和 bail 等分发模式。
 
-审批接口没有用户身份认证，只适合本机学习环境。不要将服务暴露到公网，也不要把真实业务写操作接入这个 Demo。
+本 Demo 的 Session 与 Tool Pipeline 是教学简化实现，不代表官方协议兼容。审批接口没有用户身份认证，只适合本机学习环境。不要将服务暴露到公网，也不要把真实业务写操作接入这个 Demo。
 
 ## 9. 官方源码阅读顺序
 
