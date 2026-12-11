@@ -9,6 +9,7 @@ Pi 的核心不是一个复杂的 Planner，而是一个精简、可扩展的 Ag
 - pi-ai：统一模型/provider 接口，处理模型目录、认证和流式请求。
 - pi-agent-core：维护 Agent 状态，执行 Agent Loop、工具调用和生命周期事件。
 - pi-coding-agent：把 Agent Core 组装成可用的 Coding Agent，提供文件/命令工具、Session、Context、Compaction、Skills、Extensions，以及 CLI/TUI/RPC。
+- 关键装配层是 AgentSession：把 Agent、SessionManager、SettingsManager、ResourceLoader 和 ModelRuntime 组合起来；交互式 CLI、Print/JSON、RPC 与 TypeScript SDK 共用底层 Agent/Session 机制。
 - pi-tui：终端界面组件。
 - pi-durable：仓库中另一个独立的实验性 Durable Harness，重点是原子提交、任务状态机和进程重启恢复；不要把它和基础 pi-agent-core Agent Loop 混成一个概念。
 
