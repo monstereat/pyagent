@@ -9,9 +9,10 @@
 - `deepagents`：基于 LangChain 和 LangGraph 的 Agent harness。
 - Pi Harness Demo：用 Python 教学复现 Pi 的 Agent Loop、工具生命周期、Session Tree、Compaction、Skills 和 Extensions。说明见 app/api/pi/README.md；这是架构学习 Demo，不是官方 Pi SDK。
 - Agnes Harness Demo：用 Python 教学复现 Host/Core/Loop 边界、Tool Runtime、审批和可恢复 Workflow。说明见 app/api/agnes/README.md；这是架构学习 Demo，不是官方 AGH SDK。
+- DeepSeek Harness Demo：用 Python 教学复现 Everything is a Plugin、Cordis Context、AgentLoop、Session Event Log 和 Tool Execution Pipeline。说明见 app/api/deepseek_harness/README.md；这是架构学习 Demo，不是官方 DSH SDK。
 
 模型示例统一使用 DeepSeek，配置项目根目录 `.env` 中的 `DEEPSEEK_API_KEY`，并可选设置 `DEEPSEEK_BASE_URL` 和 `DEEPSEEK_MODEL`。
-人机协同示例只演示 LangGraph 中断与恢复，不调用模型。
+人机协同示例只演示 LangGraph 中断与恢复，不调用模型。DeepSeek Harness Demo 使用确定性的 FakeLLM，不需要 API Key。
 
 ## 环境准备
 
@@ -56,6 +57,10 @@ uvicorn app.main:app --host 127.0.0.1 --port 6660 --reload --reload-dir app
 - `POST /api/v1/agnes/runs/{run_id}/approve`：审批写工具调用并恢复执行。
 - `GET /api/v1/agnes/runs/{run_id}`：查看 Run 状态、Checkpoint 和事件轨迹。
 - `POST /api/v1/agnes/runs/{run_id}/resume`：从持久化 Checkpoint 恢复运行。
+- `GET /api/v1/deepseek-harness/plugins`：查看 DSH Demo 当前装配的插件和服务。
+- `POST /api/v1/deepseek-harness/run`：运行插件化 Agent Loop；写报告前会暂停等待审批。
+- `POST /api/v1/deepseek-harness/runs/{session_id}/approval`：批准或拒绝一次具体的写工具调用。
+- `GET /api/v1/deepseek-harness/runs/{session_id}`：查看 DSH Session 事件日志和模型上下文投影。
 - `POST /api/v1/langchain/lesson/workflow/run`：运行固定工作流。
 - `POST /api/v1/langchain/lesson/routing/run`：运行意图路由。
 - `POST /api/v1/langchain/lesson/routing-methods/rules/run`：关键词规则路由。

@@ -2,7 +2,7 @@
 
 ## 当前阶段
 
-FastAPI、AI 框架与 RAG PostgreSQL 接入。
+FastAPI、AI 框架与 RAG PostgreSQL 接入，以及主流 Agent Harness 架构学习 Demo。
 
 ## 已完成
 
@@ -20,6 +20,8 @@ FastAPI、AI 框架与 RAG PostgreSQL 接入。
 - 新增 `app/api/deepagents/` 学习模块，提供核心机制、技能、记忆、审批、持久化、沙箱和异步子 Agent 示例。
 - 新增 `app/api/pi/` 学习模块，以 Python 教学复现 Pi 的 Agent Loop、流式事件、并行工具执行、JSONL Session Tree、分支、Compaction、Skills 和 Extensions；不引入 Pi 的 TypeScript 运行时依赖。
 - 新增 `/api/v1/pi/run`、Session 查看/分支/压缩接口，并在主应用和项目 README 中挂载说明。
+- 新增 `app/api/deepseek_harness/` 学习模块，以 Python 教学复现 Cordis 风格插件装配、服务依赖、Agent API / AgentLoop 插件分离、JSONL Session Event Log、工具执行流水线和一次性审批。
+- 新增 `/api/v1/deepseek-harness/run`、审批恢复、Session 查看和插件清单接口，并在主应用和项目 README 中挂载说明。
 
 ## 进行中
 
@@ -46,3 +48,4 @@ FastAPI、AI 框架与 RAG PostgreSQL 接入。
 - `.venv` 内 SQLAlchemy 2.1.9、asyncpg 0.32.0 已安装，`pip check` 无依赖冲突。
 - 本地 HTTP 冒烟检查通过：健康检查、`/api/v1/main`、`/api/v1/database/health` 和 `/docs` 均返回 200；数据库检查执行 `SELECT 1`。
 - RAG 开发 PostgreSQL 容器使用已有数据卷启动；未执行迁移或改表。
+- 2026-12-12：在隔离 Python 环境中验证 DSH Demo 核心运行逻辑：插件依赖装配、Agent API 与 AgentLoop 驱动器注册、Session 事件追加、审批通过和拒绝两条恢复路径均通过；使用 FastAPI TestClient 验证 plugins / run / approval / session 四个接口均返回 200。尚未在目标仓库环境执行完整 compileall、应用导入、OpenAPI 路由或 HTTP 冒烟验证。
