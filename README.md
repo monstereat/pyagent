@@ -8,7 +8,8 @@
 - `langgraph`：状态化图工作流运行时。
 - `deepagents`：基于 LangChain 和 LangGraph 的 Agent harness。
 
-安装 `requirements.txt` 后即可导入这些框架。当前未配置模型 API 密钥；实际调用时需按选定的模型供应商配置凭证。
+模型示例统一使用 DeepSeek，配置项目根目录 `.env` 中的 `DEEPSEEK_API_KEY`，并可选设置 `DEEPSEEK_BASE_URL` 和 `DEEPSEEK_MODEL`。
+人机协同示例只演示 LangGraph 中断与恢复，不调用模型。
 
 ## 环境准备
 
@@ -42,6 +43,18 @@ uvicorn app.main:app --host 127.0.0.1 --port 6660 --reload --reload-dir app
 
 - `GET /api/v1/health`：返回服务健康状态。
 - `GET /api/v1/database/health`：通过只读 `SELECT 1` 检查 RAG PostgreSQL 连接。
+- `POST /api/v1/langchain/ask`：运行 ReAct Agent。
+- `POST /api/v1/langchain/lesson/react/run`：运行 LangGraph 显式节点编排的 ReAct Agent。
+- `POST /api/v1/deepagents/run`：运行 DeepAgents 核心机制 Demo；其他示例见 [DeepAgents 说明](app/api/deepagents/README.md)。
+- `POST /api/v1/langchain/lesson/workflow/run`：运行固定工作流。
+- `POST /api/v1/langchain/lesson/routing/run`：运行意图路由。
+- `POST /api/v1/langchain/lesson/routing-methods/rules/run`：关键词规则路由。
+- `POST /api/v1/langchain/lesson/routing-methods/llm-python/run`：LLM 分类后由 Python 分支。
+- `POST /api/v1/langchain/lesson/routing-methods/graph/run`：LangGraph 条件边路由。
+- `POST /api/v1/langchain/lesson/plan-execute/run`：运行规划与执行。
+- `POST /api/v1/langchain/lesson/reflection/run`：运行生成与反思。
+- `POST /api/v1/langchain/lesson/multi-agent/run`：运行多智能体协作。
+- `POST /api/v1/langchain/lesson/hitl/start` 和 `/resume`：启动与恢复人工审批流程。
 
 数据库连接封装在 `app/db/`：`get_db_session` 可作为 FastAPI 依赖注入异步 SQLAlchemy 会话。配置读取项目根目录 `.env` 中的 `RELATIONAL_DB_PROVIDER` 和 `POSTGRES_URL`；当前本地 `.env` 复制自 RAG API，且不会提交到 Git。模块不会自动建表或执行迁移。
 

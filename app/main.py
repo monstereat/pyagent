@@ -4,7 +4,8 @@ from collections.abc import AsyncIterator
 from fastapi import FastAPI
 
 from app.api.database import router as database_router
-from app.api.langchain.lesson.simplelangchain.langchain import router as langchain_router
+from app.api.deepagents import router as deepagents_router
+from app.api.langchain.lesson import react_router, router as lesson_router
 from app.api.routes import router as api_router
 from app.db import dispose_database
 
@@ -18,11 +19,35 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="PyAgent API",
-    description="PyAgent 后端 API",
+    description=(
+        "PyAgent 后端 API，提供系统与数据库健康检查、DeepSeek 驱动的 ReAct Agent，"
+        "以及 LangGraph 工作流示例。交互式接口文档可在 `/docs` 查看。"
+    ),
     version="0.1.0",
+    openapi_tags=[
+        {"name": "system", "description": "服务健康状态与基础入口。"},
+        {"name": "database", "description": "RAG PostgreSQL 数据库连接检查。"},
+        {
+            "name": "ReAct Agent",
+            "description": "由 DeepSeek 驱动的 ReAct Agent，可使用计算与时间工具。",
+        },
+        {
+            "name": "LangGraph ReAct",
+            "description": "使用 LangGraph 显式编排模型与工具节点的 ReAct 示例。",
+        },
+        {"name": "01-固定工作流", "description": "按固定顺序执行生成与摘要节点。"},
+        {"name": "02-路由分发", "description": "识别意图并分发到对应处理节点。"},
+        {"name": "02-常见路由方式", "description": "对比规则匹配、LLM 加 Python 分支和 LangGraph 条件边。"},
+        {"name": "03-规划与执行", "description": "将目标拆解为步骤，逐步执行并汇总。"},
+        {"name": "04-反思自检", "description": "生成内容后评审并按反馈迭代。"},
+        {"name": "05-多智能体协作", "description": "由协调 Agent 将任务分派给专职子 Agent。"},
+        {"name": "06-人机协同断点", "description": "演示人工审批中断与恢复流程。"},
+    ],
     lifespan=lifespan,
 )
 
 app.include_router(api_router)
 app.include_router(database_router)
-app.include_router(langchain_router)
+app.include_router(deepagents_router)
+app.include_router(lesson_router)
+app.include_router(react_router)

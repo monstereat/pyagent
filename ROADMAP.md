@@ -14,6 +14,10 @@ FastAPI、AI 框架与 RAG PostgreSQL 接入。
 - `/api/v1/database/health` 已通过只读 `SELECT 1` 连通性验证。
 - `/api/v1/langchain/ask` LangChain demo 已实现：tools（calculator、current_time）、skill 指令注册表和 Pydantic 结构化输出。
 - 模型已切换为 DeepSeek（`langchain-deepseek`，读取 `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` / `DEEPSEEK_MODEL`），已记入 `requirements.txt`。
+- `lesson/` 下 6 个 LangGraph 示例路由已统一挂载，模型调用共用 DeepSeek 配置；ReAct 的 `/api/v1/langchain/ask` 路径保留。
+- 新增 `/api/v1/langchain/lesson/react/run`，通过 LangGraph 节点与条件边实现独立 ReAct 工具循环。
+- 新增 `02_routing_methods.py`，并列提供规则匹配、LLM 分类后 Python 分支、LangGraph 条件边三种路由示例；原 `02_routing.py` 保持不变。
+- 新增 `app/api/deepagents/` 学习模块，提供核心机制、技能、记忆、审批、持久化、沙箱和异步子 Agent 示例。
 
 ## 进行中
 
@@ -29,6 +33,10 @@ FastAPI、AI 框架与 RAG PostgreSQL 接入。
 
 ## 最近验证
 
+- 2026-12-11 22:05：`compileall`、应用导入及运行中 6660 `/openapi.json` 检查通过；DeepAgents 8 个、routing methods 3 个、ReAct 2 个路由已挂载，未调用模型或沙箱。
+- 2026-12-11 19:42：`compileall` 通过，应用 OpenAPI 含新 routing methods 的 3 个接口；未发起真实模型请求。
+- 2026-12-11 18:21：新增 LangGraph ReAct 图可编译，DeepSeek 工具绑定和服务端 OpenAPI 路由确认通过；未发起真实模型请求。
+- 2026-12-11 17:56：`compileall`、DeepSeek 模型及两个 Agent 构建验证通过；本地 `/openapi.json` 已列出 6 个 lesson 示例接口和 ReAct 接口，未发起真实模型请求。
 - `python -m compileall -q app` 通过。
 - DeepSeek 真实调用冒烟通过：提问「计算 128 * 3 + 45，并告诉我现在几点」，agent 调用了 calculator 和 current_time 两个工具，返回符合 `Answer` 模型的结构化 JSON（结果 429、时间、置信度 high）。
 - `.venv` 内 LangChain 1.5.2、LangGraph 1.2.25、DeepAgents 0.7.44 可导入，`pip check` 无依赖冲突。
