@@ -5,6 +5,7 @@ from fastapi import FastAPI
 
 from app.api.database import router as database_router
 from app.api.deepagents import router as deepagents_router
+from app.api.deepseek_harness import router as deepseek_harness_router
 from app.api.agnes import router as agnes_router
 from app.api.langchain.lesson import react_router, router as lesson_router
 from app.api.pi import router as pi_router
@@ -24,7 +25,8 @@ app = FastAPI(
     title="PyAgent API",
     description=(
         "PyAgent 后端 API，提供系统与数据库健康检查、DeepSeek 驱动的 ReAct Agent，"
-        "以及 LangGraph、DeepAgents、Pi 和 Agnes Harness 架构学习示例。交互式接口文档可在 /docs 查看。"
+        "以及 LangGraph、DeepAgents、Pi、Agnes 和 DeepSeek Harness 架构学习示例。"
+        "交互式接口文档可在 /docs 查看。"
     ),
     version="0.1.0",
     openapi_tags=[
@@ -53,6 +55,10 @@ app = FastAPI(
             "name": "Agnes Harness 学习 Demo",
             "description": "用 Python 教学复现 Agnes 的 Host/Core/Loop 边界、Tool Runtime、审批和可恢复 Workflow。",
         },
+        {
+            "name": "DeepSeek Harness 学习 Demo",
+            "description": "用 Python 教学复现 Cordis 插件装配、AgentLoop、Session Event Log 和 Tool Execution Pipeline。",
+        },
     ],
     lifespan=lifespan,
 )
@@ -64,3 +70,4 @@ app.include_router(lesson_router)
 app.include_router(react_router)
 app.include_router(pi_router)
 app.include_router(agnes_router)
+app.include_router(deepseek_harness_router)
