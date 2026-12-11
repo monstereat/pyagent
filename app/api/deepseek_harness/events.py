@@ -1,4 +1,8 @@
-"""A small event bus with observer and waterfall extension points."""
+"""A small event bus with observer and waterfall extension points.
+
+The async waterfall below is a teaching adaptation for Python tool execution.
+It models ordered wrapping and short-circuiting, but is not Cordis API compatible.
+"""
 
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
@@ -15,7 +19,7 @@ class EventBus:
     """Simplified Cordis-style event dispatch for the learning demo.
 
     emit() is a synchronous observation event.
-    waterfall() is an ordered middleware chain; a handler may call next_()
+    waterfall() is an async ordered middleware chain; a handler may call next_()
     to delegate, or return directly to short-circuit downstream handlers.
     """
 
