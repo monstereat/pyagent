@@ -8,13 +8,16 @@
 
 ### 第 1 步 · 跑通一条完整链路（约 5 分钟）
 
-启动服务后，调 `POST /api/v1/deepagents/run`，用默认请求即可：
+按下文的[启动方式](#启动与运行前提)打开 Swagger，向 `POST /api/v1/deepagents/run` 发送：
 
 ```json
-{"query":"调用 task 委派 concept-researcher 分析规划；把结论写入 /notes/summary.md，再读回并总结。"}
+{"query":"先调用 write_todos 列出步骤，再用 task 委派 concept-researcher 分析规划。用 write_file 把结论写入 /notes/summary.md，再用 read_file 读回。更新待办状态，最后用一句话总结。"}
 ```
 
-看返回的三个字段：`tool_calls`（模型实际调了哪些工具）、`todos`（规划状态）、`files`（本次虚拟文件）。
+- `tool_calls` 应出现 `write_todos`、`task`、`write_file` 和 `read_file`。展开每项的 `args` 和 `result`，检查委派对象、文件路径和工具是否报错。
+- `todos` 用来核对最终待办状态，`files` 应包含 `/notes/summary.md`。
+
+工具由模型选择。如果返回 200 但少了某个工具，先看轨迹里缺哪一步，再在请求中明确要求完成它。
 
 然后打开 `demo.py` 的 `build_agent`，看一次 `create_deep_agent` 怎么同时装配模型、规划、虚拟文件、两个子 Agent。
 
@@ -26,12 +29,21 @@
 
 | # | 机制 | 看哪里 | 调接口 | 学完能答 |
 | --- | --- | --- | --- | --- |
-| 1 | 规划 | `demo.py` 的 `TodoListMiddleware` | `/run` | 0.7 起 `write_todos` 为何不再默认启用？ |
+| 1 | 规划 | `demo.py` 的 `TodoListMiddleware` | `/run` | 待办为什么要写进图状态？ |
 | 2 | 虚拟文件 | `demo.py` 的 `StateBackend` | `/run` | 文件存在哪？为何不落盘、不跨请求？ |
 | 3 | 子 Agent 委派 | `demo.py` 的 `subagents` | `/run` | `task` 委派和连续调工具，上下文差在哪？ |
 | 4 | 上下文压缩 | `quality.py` 的 `run_summarization`、`run_compact` | `/summarization/run`、`/compact/run` | 被动触发与主动 `compact_conversation` 有何不同？ |
 
-前三个机制都集中在 `demo.py`，是 DeepAgents 最重要的任务链路；第四个单独在 `quality.py`，因为它需要长输入才能触发。
+前三个机制都集中在 `demo.py`。想看第四项如何触发，跑下面的对照实验。
+
+#### 对照实验 A · 被动摘要与主动压缩
+
+| 调用 | 怎么跑 | 看什么 |
+| --- | --- | --- |
+| `POST /summarization/run` | 无需请求体。示例内置长历史与 300 token 教学阈值 | `history_files` 应包含 `/conversation_history/` 下的归档路径。 |
+| `POST /compact/run` | 传 `{}` 使用教学门槛，让模型调用 `compact_conversation` | `tool_calls` 中出现该工具表示发起调用，`history_files` 非空才说明本次产生了归档。 |
+
+主动压缩可用 `{"teaching_threshold":false}` 再跑一次，体验框架工厂使用的模型默认门槛。内置短历史可能达不到门槛。被动摘要返回的 `raw_message_count` 是原始消息数，不能当作压缩后送入模型的消息数。
 
 ### 第 3 步 · 按需深入进阶能力
 
@@ -42,6 +54,30 @@
 3. **技能 + 记忆 + 权限审批 + 结构化输出 + 持久化** — `advanced.py` → `/advanced/start`、`/advanced/resume`。这是「扩展与运行边界」的一组。
 4. **Store 跨会话 + 自定义状态** — `patterns.py` → `/store/run`、`/state/run`。
 5. **执行与异步** — `extra.py` → `/sandbox/run`、`/local-execute/run`、`/async-subagent/run`。
+
+#### 对照实验 B · 恢复执行与共享资料
+
+**Checkpoint**。向 `/advanced/start` 发送下面的请求。重做时换一个文件名。
+
+```json
+{"query":"调用 write_file，把“审批实验”写入 /notes/checkpoint-lesson.md。批准后返回结构化结论。"}
+```
+
+看到 `status: approval_required` 后，向 `/advanced/resume` 提交 `{"thread_id":"替换为上一步返回的 ID","approve":true}`。观察状态变为 `completed`，检查 `output.summary`、`output.concepts` 和本地生成的笔记。这里的 `thread_id` 用于定位 SQLite 中暂停的那次图执行。
+
+**StoreBackend**。在同一个服务进程里，依次向 `/store/run` 发送下列两个请求。第二个请求刻意不带第一步保存的内容，便于核对是否读回。
+
+```json
+{"thread_id":"store-writer","query":"用文件工具将学习标记 PI-STORE-7F3A 保存到 /memory/notes.md。如果文件已存在，用编辑工具更新学习标记。"}
+```
+
+```json
+{"thread_id":"store-reader","query":"用 read_file 读取 /memory/notes.md，只返回文件里的学习标记。"}
+```
+
+如果第二次 `reply` 返回标记，说明不同 `thread_id` 可以访问同一个 Store 命名空间。本接口只返回回答和 ID，不提供工具轨迹。若看到旧值，先换一个新标记重试写入。
+
+`InMemoryStore` 随进程退出而清空。相比之下，进阶接口用 `FilesystemBackend` 把记忆与笔记写到磁盘，用 SQLite 保存执行检查点。文件后端负责文件内容，checkpointer 负责执行恢复。
 
 ## 能力地图
 
@@ -96,13 +132,23 @@
 | `/local-execute/run` | 官方 `execute` 路径（宿主机） | `extra.py` |
 | `/async-subagent/run` | 远程异步子 Agent | `extra.py` |
 
-## 运行前提
+## 启动与运行前提
 
-- 模型接口需要项目 `.env` 里的 `DEEPSEEK_API_KEY`。
+按[项目 README](../../../README.md) 安装依赖，从项目根目录启动：
+
+```bash
+uvicorn app.main:app --host 127.0.0.1 --port 6660 --reload --reload-dir app
+```
+
+打开 [Swagger UI](http://127.0.0.1:6660/docs)，找到「DeepAgents 学习 Demo」。
+
+- 除 `/sandbox/run` 和 `/local-execute/run` 外，各示例路径可以触发真实 DeepSeek 调用，需要项目 `.env` 里的 `DEEPSEEK_API_KEY`，请按需运行。
 - `/sandbox/run` 需要 Docker 和本机已有的 `postgres:16-alpine` 镜像。
 - `/async-subagent/run` 需要 `DEEPAGENTS_ASYNC_GRAPH_ID` 和 `DEEPAGENTS_ASYNC_URL`，未配置返回 503。
 
 运行 `/advanced/start` 后，产物落在 `.tmp/deepagents-demo/`：`files/` 存记忆和笔记，`checkpoints.sqlite` 存断点。清理前确认不再需要，不要直接清空整个 `.tmp/`。
+
+此前已用真实模型跑通核心链路、审批恢复、Rubric 和被动摘要。主动压缩与子 Agent 状态回写此前验证到本地装配，尚无真实模型端到端结果。远程异步子 Agent 的成功路径需要已部署图。
 
 ## 自测题
 
