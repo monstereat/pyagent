@@ -4,7 +4,11 @@ from functools import lru_cache
 
 from deepagents import HarnessProfile, RubricMiddleware, create_deep_agent, register_harness_profile
 from deepagents.backends import StateBackend
-from deepagents.middleware.summarization import SummarizationMiddleware
+from deepagents.middleware.summarization import (
+    SummarizationMiddleware,
+    SummarizationToolMiddleware,
+    create_summarization_tool_middleware,
+)
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
@@ -20,6 +24,10 @@ class RubricRequest(BaseModel):
         default="结论必须分别说明规划、虚拟文件与子 Agent 的职责；必须指出一个设计取舍。",
         min_length=1, max_length=1000,
     )
+
+
+class CompactRequest(BaseModel):
+    teaching_threshold: bool = True
 
 
 @router.post("/rubric/run", summary="按验收标准评分并自动修订")
@@ -99,3 +107,35 @@ def run_summarization():
     return {"reply": str(result["messages"][-1].content),
             "history_files": history_paths,
             "raw_message_count": len(result["messages"])}
+
+
+@router.post("/compact/run", summary="主动调用 compact_conversation")
+def run_compact(req: CompactRequest):
+    model = get_deepseek_model()
+    backend = StateBackend()
+    # The factory is the normal public API. Its eligibility gate follows the
+    # model's context limit, so short teaching transcripts may be rejected.
+    manual = create_summarization_tool_middleware(model, backend)
+    if req.teaching_threshold:
+        # Public constructors give this isolated lesson a reachable threshold.
+        manual = SummarizationToolMiddleware(SummarizationMiddleware(
+            model=model, backend=backend, trigger=("messages", 6), keep=("messages", 2),
+        ))
+    agent = create_deep_agent(
+        model=model, backend=backend, middleware=[manual],
+        system_prompt="先调用 compact_conversation 主动压缩历史，然后一句话回答。",
+    )
+    messages = []
+    for index in range(4):
+        messages.extend([
+            {"role": "user", "content": f"资料 {index}：规划、文件和委派。"},
+            {"role": "assistant", "content": f"已记录资料 {index}。"},
+        ])
+    messages.append({"role": "user", "content": "先主动压缩，再概括主题。"})
+    result = agent.invoke({"messages": messages})
+    calls = [call["name"] for message in result["messages"]
+             for call in getattr(message, "tool_calls", [])]
+    return {"reply": str(result["messages"][-1].content),
+            "tool_calls": calls,
+            "history_files": sorted(path for path in result.get("files", {})
+                                    if path.startswith("/conversation_history/"))}

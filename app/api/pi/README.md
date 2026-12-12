@@ -83,7 +83,7 @@ Pi 的 Session 使用 append-only JSONL 记录。每个 entry 有自己的 id �
 - System Prompt：基础指令、当前工具说明、项目上下文。
 - Active Branch：当前分支的 user / assistant / tool result。
 - Skills：默认只注入 Skill 的名称、描述和路径；相关时再读取完整 SKILL.md。
-- Extensions：可以通过 hooks 追加或调整上下文。
+- Extensions：每轮请求在 Session 投影完成后调用 `augment_context()`。示例在系统提示中加入扩展能力说明，提示只用于当轮模型请求。
 
 因此，Session 保存的是长期记录，Context 是本轮真正交给模型的内容，两者不能混为一谈。
 
@@ -100,7 +100,9 @@ Pi 的 Session 使用 append-only JSONL 记录。每个 entry 有自己的 id �
 
 ### 3.5 Extensions 与 Skills：扩展行为和扩展知识是两回事
 
-- Extension 是可执行代码：可以注册工具、命令、事件监听器和工具前后置 Hook。
+- Extension 是可执行代码。本 Demo 支持工具注册、上下文调整、生命周期事件监听及工具前后置 Hook。
+- `register_tools()` 提供的工具会在 Runtime 初始化时与内置工具合并，同名工具会报错。在 `POST /api/v1/pi/run` 中询问「请调用 inspect_pi_extension 并说明它的结果」，可在 `tool_calls` 和 `extension_audit` 中观察调用。
+- CLI 命令注册属于上游 Pi 的扩展能力，当前 HTTP Demo 的扩展入口是模型工具与 hooks。
 - Skill 是按需加载的说明文档：启动时只暴露 name/description/path，模型需要时再读取完整指令。
 
 安全边界要特别注意：Pi 的 Extension 在 Pi 进程内运行，拥有宿主进程权限。Pi 本身不提供完整的文件、进程、网络权限隔离；需要时应在外部使用容器或 Sandbox。本 Demo 不提供 shell 工具，文件读写仅限制在 skills 和独立 workspace。
@@ -113,7 +115,7 @@ Pi 的 Session 使用 append-only JSONL 记录。每个 entry 有自己的 id �
 | session.py | JSONL 追加记录、parentId 树、active branch、Context 重建、Compaction | packages/coding-agent/src/core/session-manager.ts |
 | resources.py | Skill 元数据发现、System Prompt 组装 | packages/coding-agent/src/core/skills.ts、system-prompt.ts |
 | tools.py | 工具定义、参数 Schema、受限文件读写 | packages/coding-agent/src/core/tools/ |
-| extensions.py | Extension Registry、事件 Hook、工具前后置 Hook | packages/coding-agent/src/core/extensions/ |
+| extensions.py | 工具注册、上下文调整、事件 Hook、工具前后置 Hook | packages/coding-agent/src/core/extensions/ |
 | demo.py | FastAPI 接口与各模块装配 | packages/coding-agent/src/core/agent-session.ts |
 | assets/skills/pi-core/SKILL.md | 按需加载的架构技能 | Pi Agent Skills |
 

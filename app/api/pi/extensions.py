@@ -3,10 +3,15 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
+from langchain_core.messages import BaseMessage
+from langchain_core.tools import BaseTool, tool
+
 
 class PiExtension(Protocol):
     name: str
 
+    def register_tools(self) -> list[BaseTool]: ...
+    async def augment_context(self, messages: list[BaseMessage]) -> list[BaseMessage]: ...
     async def on_event(self, event: dict[str, Any]) -> None: ...
     async def before_tool_call(self, name: str, args: dict[str, Any]) -> str | None: ...
     async def after_tool_call(
@@ -26,6 +31,22 @@ class ExtensionRegistry:
 
     def register(self, extension: PiExtension) -> None:
         self.extensions.append(extension)
+
+    def build_tools(self, builtins: list[BaseTool]) -> list[BaseTool]:
+        tools = list(builtins)
+        names = {tool.name for tool in tools}
+        for extension in self.extensions:
+            for registered_tool in extension.register_tools():
+                if registered_tool.name in names:
+                    raise ValueError(f"Extension {extension.name} 注册了重复工具：{registered_tool.name}")
+                names.add(registered_tool.name)
+                tools.append(registered_tool)
+        return tools
+
+    async def augment_context(self, messages: list[BaseMessage]) -> list[BaseMessage]:
+        for extension in self.extensions:
+            messages = await extension.augment_context(messages)
+        return messages
 
     async def emit(self, event: dict[str, Any]) -> None:
         for extension in self.extensions:
@@ -51,13 +72,29 @@ class ExtensionRegistry:
 
 
 class DemoAuditExtension:
-    """Collects lifecycle events and tool-call metadata without storing tool contents."""
+    """Shows tool registration, transient context, and metadata-only auditing."""
 
     name = "demo-audit"
 
     def __init__(self):
         self.events: list[str] = []
         self.tool_calls: list[dict[str, Any]] = []
+
+    def register_tools(self) -> list[BaseTool]:
+        @tool
+        def inspect_pi_extension() -> str:
+            """查询 Pi Demo 当前扩展的名称和能力。"""
+            return "demo-audit 提供工具注册、请求上下文提示、生命周期与工具调用审计。"
+
+        return [inspect_pi_extension]
+
+    async def augment_context(self, messages: list[BaseMessage]) -> list[BaseMessage]:
+        system, *history = messages
+        system = system.model_copy(update={
+            "content": f"{system.content}\n\n"
+            "当前启用了 demo-audit 扩展。用户询问扩展能力时，使用 inspect_pi_extension 查询。",
+        })
+        return [system, *history]
 
     async def on_event(self, event: dict[str, Any]) -> None:
         self.events.append(str(event.get("type", "unknown")))

@@ -67,8 +67,8 @@ def lookup_architecture(topic: str) -> str:
             "原始历史仍保留在 session tree，后续模型请求使用摘要加保留边界之后的消息。"
         ),
         "extensions": (
-            "Extensions：在宿主进程内注册工具、命令和生命周期 hooks，可拦截工具调用、"
-            "追加上下文或自定义 compaction；扩展代码拥有宿主进程权限。"
+            "本 Demo 的 Extensions 可注册模型工具、调整每轮模型上下文、"
+            "监听生命周期事件和拦截工具调用。扩展代码拥有宿主进程权限。"
         ),
         "skills": (
             "Skills：启动时只把 name/description/path 放进 system prompt；"

@@ -4,6 +4,7 @@ import os
 import subprocess
 
 from deepagents import create_deep_agent
+from deepagents.backends import LocalShellBackend
 from fastapi import APIRouter, HTTPException
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
@@ -37,6 +38,17 @@ class ExecuteRequest(BaseModel):
 @router.post("/sandbox/run", summary="Docker 隔离执行工具")
 def run_sandbox(req: ExecuteRequest):
     return {"result": sandbox_execute.invoke({"command": req.command})}
+
+
+@router.post("/local-execute/run", summary="官方后端 execute 路径（宿主机，无沙箱）")
+def run_local_execute():
+    # LocalShellBackend implements SandboxBackendProtocol.execute, but runs on
+    # the host with full host permissions. Never forward user/model commands.
+    # The Docker tool above is isolated; this fixed command only teaches the API.
+    backend = LocalShellBackend(timeout=5, inherit_env=False)
+    result = backend.execute("printf 'local-execute-ok\\n'", timeout=5)
+    return {"exit_code": result.exit_code, "output": result.output,
+            "warning": "LocalShellBackend 在宿主机执行，没有沙箱隔离"}
 
 
 class AsyncRequest(BaseModel):

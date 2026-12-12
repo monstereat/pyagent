@@ -10,10 +10,12 @@ from typing import Any
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
+    BaseMessage,
     HumanMessage,
     SystemMessage,
     ToolMessage,
 )
+from langchain_core.tools import BaseTool
 
 from .extensions import ExtensionRegistry
 from .session import SessionStore
@@ -47,16 +49,16 @@ class PiAgentRuntime:
         self,
         model: Any,
         session: SessionStore,
-        tools: list[Any],
+        tools: list[BaseTool],
         system_prompt: str,
         extensions: ExtensionRegistry,
         max_turns: int = 6,
     ):
         self.model = model
         self.session = session
-        self.tools = tools
-        self.tools_by_name = {tool.name: tool for tool in tools}
-        self.bound_model = model.bind_tools(tools)
+        self.tools = extensions.build_tools(tools)
+        self.tools_by_name = {tool.name: tool for tool in self.tools}
+        self.bound_model = model.bind_tools(self.tools)
         self.system_prompt = system_prompt
         self.extensions = extensions
         self.max_turns = max_turns
@@ -179,10 +181,11 @@ class PiAgentRuntime:
 
                 # Rebuild from the active session branch before every model request.
                 context_messages = self.session.build_context_messages()
-                request_messages = [
+                request_messages: list[BaseMessage] = [
                     SystemMessage(content=self.system_prompt),
                     *context_messages,
                 ]
+                request_messages = await self.extensions.augment_context(request_messages)
                 assistant_message = await self._stream_assistant(request_messages)
                 self.session.append_message(assistant_message)
 

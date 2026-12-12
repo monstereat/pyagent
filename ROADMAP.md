@@ -37,6 +37,8 @@ FastAPI、AI 框架与 RAG PostgreSQL 接入，以及主流 Agent Harness 架构
 
 ## 最近验证
 
+- 2026-12-12 14:41：Pi Extension 工具注册和上下文 hook 已通过 FastAPI TestClient 离线验证，覆盖两轮 Agent Loop、工具审计、上下文不落盘与重名拒绝。使用模型替身，未调用 DeepSeek。
+- 2026-12-12 14:32：DeepAgents 主动压缩工具、StoreBackend、自定义状态子 Agent 和 LocalShellBackend 固定命令示例完成；`compileall`、模块导入、OpenAPI 12 个路由及本地构建／读写检查通过。未发真实模型请求，主动压缩与子 Agent 回写尚未做模型端到端验证。
 - 2026-12-11：Pi 模块的 session/resources/tools/extensions/runtime/demo、模块入口及 app/main.py 共 7 个 Python 文件通过独立语法编译检查；未执行应用导入、HTTP 冒烟或真实模型请求。
 - 2026-12-11 22:05：`compileall`、应用导入及运行中 6660 `/openapi.json` 检查通过；DeepAgents 8 个、routing methods 3 个、ReAct 2 个路由已挂载，未调用模型或沙箱。
 - 2026-12-11 19:42：`compileall` 通过，应用 OpenAPI 含新 routing methods 的 3 个接口；未发起真实模型请求。
