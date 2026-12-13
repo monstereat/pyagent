@@ -1,194 +1,153 @@
-# 先看底部的具体扩展如何注册新工具，再看注册表如何把多个扩展交给运行器。
-"""A tiny extension registry with lifecycle and tool-call hooks."""
-# 把类型标注留到稍后解析，这样可以先引用后面才定义的类。
-from __future__ import annotations
+# 以写笔记为例，扩展可以在写之前检查位置，在写之后记录结果。
+"""想知道扩展到底能改什么，先读下面的 DemoAuditExtension，再回来看注册表什么时候调用它。"""
+from __future__ import annotations  # 让后面定义的扩展类型也可以提前写进说明。
 
-# Protocol 描述扩展要具备哪些方法，具体行为由各扩展自己编写。
-from typing import Any, Protocol
+from typing import Any, Protocol  # Protocol 列出扩展需要提供哪些方法，具体实现可以各不相同。
 
-# 用共同的消息类型表示用户、助手和工具发来的内容。
-from langchain_core.messages import BaseMessage
-# 让不同来源的工具可以放在同一份清单中。
-from langchain_core.tools import BaseTool, tool
+from langchain_core.messages import BaseMessage  # 扩展可以接触本次准备发给模型的各种消息。
+from langchain_core.tools import BaseTool, tool  # 扩展既能接收现成的工具，也能把自己的函数变成新工具。
 
 
-# 先看扩展能参与的五个时机，省略号表示这里只约定写法。
+# 扩展可以给模型新工具、补充提示、旁听事件，也可以在工具执行前后介入。
 class PiExtension(Protocol):
-    # 用可读名字标识扩展，出错时能找到来源。
-    name: str
+    name: str  # 注册失败时靠这个名字找到出问题的扩展。
 
-    # 装配时交出额外工具，例如查询当前扩展能力。
-    def register_tools(self) -> list[BaseTool]: ...
-    # 请求模型前可以补充这轮才需要的背景。
-    async def augment_context(self, messages: list[BaseMessage]) -> list[BaseMessage]: ...
-    # 运行中接收开始、结束等通知。
-    async def on_event(self, event: dict[str, Any]) -> None: ...
-    # 执行前可以返回拦截原因，返回 None 表示允许继续检查。
-    async def before_tool_call(self, name: str, args: dict[str, Any]) -> str | None: ...
-    # 工具返回后可以记录结果，也可以修改交给模型的内容。
-    async def after_tool_call(
-        self,
-        name: str,
-        args: dict[str, Any],
-        result: str,
-        is_error: bool,
-    ) -> str: ...
+    # 例如给模型增加一个查询扩展能力的工具。
+    def registerTools(self) -> list[BaseTool]: ...
+    # 这一轮需要临时提醒模型什么？
+    async def onContext(self, messages: list[BaseMessage]) -> list[BaseMessage]: ...
+    # 只观察发生了什么，不改变结果。
+    async def onEvent(self, event: dict[str, Any]) -> None: ...
+    # 如果不让执行，就告诉调用方原因。
+    async def onToolCall(self, name: str, args: dict[str, Any]) -> str | None: ...
+    # 可以在交给模型之前处理工具的返回内容。
+    async def onToolResult(
+        self,  # 这次回调属于哪个扩展，就能使用它自己的记录。
+        name: str,  # 告诉扩展执行的是读文件还是写文件。
+        args: dict[str, Any],  # 例如写笔记时，参数里会带文件名和正文。
+        result: str,  # 工具实际交回的文字，失败时也可能是错误原因。
+        is_error: bool,  # 有了这个标记，扩展不用从文字里猜执行是否成功。
+    ) -> str: ...  # 最终交回的文字会传给下一个扩展或模型。
 
 
-# 运行器只调用这一个对象，由它依次通知所有扩展。
-class ExtensionRegistry:
+# 同时安装多个扩展时，按注册顺序依次询问。
+class ExtensionRunner:
+    # 把扩展放在同一处管理，运行器只需要知道什么时候通知它们。
     """Extensions are composed by the host and called at runtime hook points."""
 
-    # 可以在创建时一次交入多项扩展。
+    # 每个运行器可以有自己的一组扩展。
     def __init__(self, extensions: list[PiExtension] | None = None):
-        # 没有扩展时用空清单，后续遍历自然跳过。
-        self.extensions = extensions or []
+        self.extensions = extensions or []  # 没装扩展时，内置工具仍然照常可用。
 
-    # 支持在装配阶段再加一个扩展。
+    # 新加入的扩展排在已有扩展后面。
     def register(self, extension: PiExtension) -> None:
-        # 追加顺序也决定后续检查的先后。
-        self.extensions.append(extension)
+        self.extensions.append(extension)  # 放到队尾，保留已有扩展的处理顺序。
 
-    # 组合内置能力和各扩展额外提供的工具。
-    def build_tools(self, builtins: list[BaseTool]) -> list[BaseTool]:
-        # 复制原清单，避免影响调用者保存的内置工具。
-        tools = list(builtins)
-        # 先记住已经被占用的名字。
-        names = {tool.name for tool in tools}
-        # 按注册顺序询问每个扩展。
-        for extension in self.extensions:
-            # 一个扩展可以一次提供多个工具。
-            for registered_tool in extension.register_tools():
-                # 同名时模型无法分辨应该调用哪个函数。
-                if registered_tool.name in names:
-                    # 指出冲突来自哪个扩展和工具。
+    # 两个工具重名时，模型就没法指定要用哪一个，所以在启动时直接报错。
+    def getActiveTools(self, builtins: list[BaseTool]) -> list[BaseTool]:
+        tools = list(builtins)  # 先复制内置清单，避免给这次任务加工具时改到原来的清单。
+        names = {tool.name for tool in tools}  # 记住已用的名字，防止扩展覆盖 read 之类的工具。
+        for extension in self.extensions:  # 依次问每个扩展能提供哪些新能力。
+            for registered_tool in extension.registerTools():  # 一个扩展也可以一次提供好几个工具。
+                if registered_tool.name in names:  # 如果名字已被占用，就无法确定模型想调用哪一个。
+                    # 把扩展名和冲突的工具名都报出来，方便修改。
                     raise ValueError(f"Extension {extension.name} 注册了重复工具：{registered_tool.name}")
-                # 新工具的名称也要参与下一次冲突检查。
-                names.add(registered_tool.name)
-                # 加入稍后要绑定给模型的清单。
-                tools.append(registered_tool)
-        # 运行器将按这份清单查找实际函数。
-        return tools
+                names.add(registered_tool.name)  # 后面的扩展也不能再用刚选好的名字。
+                tools.append(registered_tool)  # 现在这个工具和内置工具一样可以供模型选择。
+        return tools  # 返回完整清单，供运行器一边告诉模型，一边按名字查找函数。
 
-    # 让每个扩展都有机会准备本轮模型输入。
-    async def augment_context(self, messages: list[BaseMessage]) -> list[BaseMessage]:
-        # 先注册的扩展先调整。
-        for extension in self.extensions:
-            # 前一个扩展处理后的消息成为下一个扩展的输入。
-            messages = await extension.augment_context(messages)
-        # 最终版本只供这一次模型请求使用。
-        return messages
+    # 后一个扩展能看到前一个扩展刚补的内容。
+    async def emitContext(self, messages: list[BaseMessage]) -> list[BaseMessage]:
+        for extension in self.extensions:  # 按安装的顺序请扩展检查本轮消息。
+            messages = await extension.onContext(messages)  # 用上一位刚调整过的内容继续，避免前面的修改丢失。
+        return messages  # 等所有扩展都看过后，再把这份消息发给模型。
 
-    # 把同一件运行中发生的事通知给订阅者。
+    # 每个扩展都能听到同一件事，比如某个工具刚刚执行完。
     async def emit(self, event: dict[str, Any]) -> None:
-        # 每个扩展都可以独立记录这次事件。
-        for extension in self.extensions:
-            # 等当前扩展处理完再通知下一个。
-            await extension.on_event(event)
+        for extension in self.extensions:  # 例如一次工具调用开始了，所有扩展都能收到通知。
+            await extension.onEvent(event)  # 等当前扩展记下这件事，再通知下一个。
 
-    # 在工具真正产生影响前逐项检查。
-    async def before_tool_call(self, name: str, args: dict[str, Any]) -> str | None:
-        # 按顺序取得每个扩展的判断。
-        for extension in self.extensions:
-            # 让扩展根据工具名和参数决定是否阻止。
-            reason = await extension.before_tool_call(name, args)
-            # 有说明文字就代表该扩展不允许执行。
-            if reason:
-                # 遇到第一个拒绝就停，后面的扩展不能改成允许。
-                return reason
-        # 所有扩展都没反对，运行器才会查找实际工具。
-        return None
+    # 只要有一个扩展反对，就立即把理由交回运行器。
+    async def emitToolCall(self, name: str, args: dict[str, Any]) -> str | None:
+        for extension in self.extensions:  # 写文件前每个扩展都有机会检查。
+            reason = await extension.onToolCall(name, args)  # 例如审核扩展会查看文件路径，发现不合适就给出理由。
+            if reason:  # 只要有人提出了具体反对意见，就不再往下执行。
+                return reason  # 把理由交给运行器，它会告诉模型这次为什么没写成。
+        return None  # 所有检查都通过了，工具可以继续。
 
-    # 统一处理成功结果、被拦截的原因和执行错误。
-    async def after_tool_call(
-        self,
-        name: str,
-        args: dict[str, Any],
-        result: str,
-        is_error: bool,
-    ) -> str:
-        # 每个扩展都能观察前一步的输出。
-        for extension in self.extensions:
-            # 用扩展交回的新内容继续传递，保留失败标记。
-            result = await extension.after_tool_call(name, args, result, is_error)
-        # 这是模型最后读到的工具结果。
-        return result
+    # 例如第一个扩展先隐藏敏感信息，第二个扩展就只会看到处理后的结果。
+    async def emitToolResult(
+        self,  # 注册表负责把同一次调用的信息交给各个扩展。
+        name: str,  # 用工具名字区分读、写和查询。
+        args: dict[str, Any],  # 保留原来的输入，方便对照工具交回的内容。
+        result: str,  # 第一个扩展看到的是工具的原始答复。
+        is_error: bool,  # 工具失败时也要让扩展知道，方便留下记录。
+    ) -> str:  # 处理过的文字随后会作为工具答复进入对话。
+        for extension in self.extensions:  # 先执行最早注册的扩展。
+            # 每个扩展都能接着处理前一个交回的文字。
+            result = await extension.onToolResult(name, args, result, is_error)
+        return result  # 最后一份结果才是模型会看到的版本。
 
 
-# 用一个具体扩展示范新增工具、临时提示和写入检查。
+# 这个例子同时演示两件事。它能增加查询工具，也能拦住不合适的写操作。
 class DemoAuditExtension:
+    # 例如问“当前扩展会做什么”，就可以观察扩展自己提供的工具。
     """Shows tool registration, transient context, and metadata-only auditing."""
 
-    # 该名字也会出现在工具能力说明中。
-    name = "demo-audit"
+    name = "demo-audit"  # 模型问起启用了哪些扩展时，可以用这个名字指认它。
 
-    # 为这一次运行单独准备审计记录。
+    # 这两份记录最后会出现在 Swagger 的 extension_audit 里。
     def __init__(self):
-        # 这里只记事件名，完整事件由运行器保存。
-        self.events: list[str] = []
-        # 另记调用结果的长度和成败，便于与工具轨迹对照。
-        self.tool_calls: list[dict[str, Any]] = []
+        self.events: list[str] = []  # 记录本轮经历了哪些步骤，例如开始提问和结束回答。
+        self.tool_calls: list[dict[str, Any]] = []  # 另存一份工具使用情况，方便只看文件有没有写成功。
 
-    # 声明这个扩展额外提供的查询能力。
-    def register_tools(self) -> list[BaseTool]:
-        # 将下面的查询函数包装成模型可选工具。
+    # 这个工具来自扩展，所以你在 tools.py 的内置清单里找不到它。
+    def registerTools(self) -> list[BaseTool]:
+        # 问模型“当前扩展能做什么”时，可以观察它有没有调用这里。
         @tool
-        # 模型想了解当前扩展时可以调用它。
+        # 让模型自己查一下本次安装的扩展有哪些能力。
         def inspect_pi_extension() -> str:
-            """查询 Pi Demo 当前扩展的名称和能力。"""
-            # 给出固定的能力说明，不需要再询问模型。
-            return "demo-audit 提供工具注册、请求上下文提示、生命周期与工具调用审计。"
+            """查询 Pi Demo 当前扩展的名称和能力。"""  # 这句话会出现在模型能看到的工具说明里。
+            return "demo-audit 提供工具注册、请求上下文提示、生命周期与工具调用审计。"  # 工具给模型一份本地说明，不用为这个问题访问网络。
 
-        # 注册表会把这项加入内置工具清单。
-        return [inspect_pi_extension]
+        return [inspect_pi_extension]  # 注册表会把这个新工具和原来的读写工具放到一起。
 
-    # 每次模型请求前提醒它有这个新工具可用。
-    async def augment_context(self, messages: list[BaseMessage]) -> list[BaseMessage]:
-        # 第一条是系统要求，星号收集后面所有历史消息。
-        system, *history = messages
-        # 复制系统消息并附加提示，避免每轮都改动原始提示。
-        system = system.model_copy(update={
-            "content": f"{system.content}\n\n"
-            "当前启用了 demo-audit 扩展。用户询问扩展能力时，使用 inspect_pi_extension 查询。",
+    # 给本轮系统提示加一句使用说明，帮助模型发现刚注册的工具。
+    async def onContext(self, messages: list[BaseMessage]) -> list[BaseMessage]:
+        system, *history = messages  # 第一条是工作要求，后面才是之前聊过的话。
+        system = system.model_copy(update={  # 只修改这次要用的副本，避免每次提问时重复追加说明。
+            "content": f"{system.content}\n\n"  # 先保留原有要求，尤其是文件读写限制。
+            "当前启用了 demo-audit 扩展。用户询问扩展能力时，使用 inspect_pi_extension 查询。",  # 再说明什么时候可以调用刚增加的查询工具。
         })
-        # 把新的第一条与原历史重新拼在一起。
-        return [system, *history]
+        return [system, *history]  # 把新说明放回开头，后面的对话顺序保持不变。
 
-    # 审计只关心事件发生顺序。
-    async def on_event(self, event: dict[str, Any]) -> None:
-        # 提取事件名称，缺失时仍留下未知事件记录。
+    # 这里只记事件名称，完整内容在运行器的 events 里。
+    async def onEvent(self, event: dict[str, Any]) -> None:
+        # 例如看到 turn_start 就知道又要问模型一轮了。
         self.events.append(str(event.get("type", "unknown")))
 
-    # 演示扩展如何在工具真正执行前拒绝写入。
-    async def before_tool_call(self, name: str, args: dict[str, Any]) -> str | None:
-        # 只对写工具施加这项额外检查。
-        if name == "write":
-            # 缺路径按空串处理，下一步就会被拒绝。
-            path = str(args.get("path", ""))
-            # 只接受工作区下的文件名。
-            if not path.startswith("workspace/"):
-                # 运行器收到这段原因后会跳过写操作。
-                return "写入路径不在 Demo workspace 中"
-            # 即使在工作区里也要逐层检查受保护的名称。
+    # 先检查模型想写到哪里。路径不合要求时，文件工具根本不会启动。
+    async def onToolCall(self, name: str, args: dict[str, Any]) -> str | None:
+        if name == "write":  # 这个扩展只在写入前检查路径，读取另有工具自己的检查。
+            path = str(args.get("path", ""))  # 从模型提交的参数里找它准备写入的位置。
+            if not path.startswith("workspace/"):  # 练习笔记只能放在 workspace 里。
+                return "写入路径不在 Demo workspace 中"  # 把允许的位置告诉模型，方便它换个路径重试。
+            # 即使开头写对了，也不能往配置文件或依赖目录里写。
             if any(part in path.split("/") for part in (".env", ".git", "node_modules")):
-                # 说明拒绝原因，让模型重新选择目标。
-                return "目标路径属于受保护目录"
-        # 其他请求继续，文件工具还会自己检查真实路径。
-        return None
+                return "目标路径属于受保护目录"  # 把拒绝原因记下来，方便用户分清权限问题和文件故障。
+        return None  # 没发现要拦下的情况，交给后续检查。
 
-    # 在工具结束后记录可供排查的信息。
-    async def after_tool_call(
-        self,
-        name: str,
-        args: dict[str, Any],
-        result: str,
-        is_error: bool,
-    ) -> str:
-        # 只记名称、成败和长度，避免审计表重复保存文件全文。
-        self.tool_calls.append({
-            "name": name,
-            "is_error": is_error,
-            "result_length": len(result),
+    # 即使写入被拒绝，也要记下这次尝试。返回原文，让模型知道发生了什么。
+    async def onToolResult(
+        self,  # 这份记录只属于当前扩展。
+        name: str,  # 靠名字就能知道这次尝试做什么。
+        args: dict[str, Any],  # 这里收到原始参数，但下面的记录不会复制整份笔记。
+        result: str,  # 用结果的长度判断工具是否交回了内容。
+        is_error: bool,  # 即使路径被拒绝，也要留下失败标记。
+    ) -> str:  # 记录完毕后仍要把答复交回运行器。
+        self.tool_calls.append({  # 每尝试一次工具就留一条记录。
+            "name": name,  # 知道是哪个工具，才好去 tool_calls 找详细信息。
+            "is_error": is_error,  # 失败的操作也会列出来，便于排查。
+            "result_length": len(result),  # 只记有多少个字符，避免重复保存整篇正文。
         })
-        # 这次扩展只观察结果，模型收到的内容保持原样。
-        return result
+        return result  # 这个扩展只做记录，模型仍能读到原本的答复。

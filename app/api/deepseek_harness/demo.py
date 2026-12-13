@@ -1,24 +1,21 @@
-# 先查 plugins 看哪些能力已经装好，再用 run 触发一次需要审批的报告写入。
-"""FastAPI endpoints for the DeepSeek Harness architecture demo."""
+"""拿同一份销售报告做两次实验，一次同意写文件，一次拒绝，看看最后的回答有什么区别。"""
 
-# 把本组实验挂到 FastAPI 上，接口名称会出现在 Swagger 里。
+from typing import Literal
+
 from fastapi import APIRouter, HTTPException
-# 用字段声明请求格式，让 FastAPI 在进入函数前检查参数。
 from pydantic import BaseModel, Field
 
-# 获取装配好的插件和服务，多个接口可以使用同一套运行环境。
-from .runtime import get_runtime
+from .runtime import getRuntime
+from .team import TeamRequest, runTeam
 
-# 把下面的接口放进同一个 Swagger 分组，方便按实验查找。
 router = APIRouter(
     prefix="/api/v1/deepseek-harness",
     tags=["DeepSeek Harness 学习 Demo"],
 )
 
 
-# 开始一次新会话需要一段用户问题。
+# 这里用固定的销售样例。换问题可以改变输入记录，模拟模型仍会走同一套步骤。
 class RunRequest(BaseModel):
-    # 默认问题会演示读取资料和申请写入报告。
     query: str = Field(
         default="分析本周销售额下降的原因，并生成一份报告。",
         min_length=1,
@@ -26,17 +23,14 @@ class RunRequest(BaseModel):
     )
 
 
-# 对会话中尚未完成的工具调用作决定。
+# 默认只同意这一次写入，下一次请求有自己的编号。
 class ApprovalRequest(BaseModel):
-    # true 让工具继续，false 交回拒绝结果。
     approve: bool
-    # 默认同意当前调用一次，后续请求要重新核对编号。
     level: str = Field(default="allowed-once")
 
 
-# 向指定会话补充一条指令。
+# 追加一句新要求时，原来的会话编号放在网址里。
 class SteerRequest(BaseModel):
-    # 实验时显式填写非空内容，便于在事件里找到这次追加。
     content: str = Field(default="", min_length=1, max_length=2000)
 
 
@@ -46,15 +40,13 @@ class SteerRequest(BaseModel):
     description=(
         "看清提出工具请求、检查权限和真正执行是三个不同的步骤。\n\n"
         "在 `events` 里找读数据的 `tool/result`，再看 `pending_approval.name` 是否为 `write_report`。记下 `session_id` 供审批使用。\n\n"
-        "源码入口 `runtime.py → AgentLoop.run`。"
+        "源码入口 `runtime.py → ReactLoopAgent.turn`。"
     ),
 )
-# 学习程序怎样把“AI 想写文件”和“允许它写文件”分成两步。
-# FakeLLM 先请求读销售数据，再请求写报告。ApprovalPlugin 根据工具的读写标记决定是否需要人同意。
-# 在 runtime.py 的 AgentLoop.run 里看 waiting_approval 从哪里返回。此时已有报告正文，写文件函数还没执行。
-async def run_demo(req: RunRequest) -> dict:
-    # 运行到需要人审批或已有最终答复时返回。
-    return await get_runtime().service("agents").run(req.query)
+# 先看为什么报告写到一半停了。读数据可以直接做，写文件要先等你点头。
+# 拿返回的 session_id 做下一步。主流程在 runtime.py 的 ReactLoopAgent.turn。
+async def run(req: RunRequest) -> dict:
+    return await getRuntime().service("agents").run(req.query)
 
 
 @router.post(
@@ -66,25 +58,18 @@ async def run_demo(req: RunRequest) -> dict:
         "源码入口 `runtime.py → AgentRegistry.approve`。"
     ),
 )
-# 学习为什么拒绝保存报告后，接口仍可能说这一轮已经完成。
-# 看 AgentRegistry.approve。同意时给原调用登记许可，拒绝时直接给它补一条“用户拒绝”的工具结果。
-# 模型拿到拒绝原因就能回答你。completed 说明这轮对话结束，文件有没有写成功，要看 write_report 的结果。
-async def approve_tool(
+# 这里演示怎样从刚才停下的地方继续。
+# 同意后才执行写文件。拒绝也会给模型一条结果，让它知道文件没写成。
+async def approve(
     session_id: str, req: ApprovalRequest
 ) -> dict:
-    # 审批前需要找回会话并确认确实有待办。
     try:
-        # 把会话编号、是否同意和授权范围一起交给服务。
-        return await get_runtime().service("agents").approve(
+        return await getRuntime().service("agents").approve(
             session_id, req.approve, req.level
         )
-    # 本地找不到这段会话的历史文件。
     except FileNotFoundError as exc:
-        # 返回未找到，提醒调用者检查路径里的编号。
         raise HTTPException(status_code=404, detail="Session 不存在") from exc
-    # 参数格式或当前进度不满足这一步的要求。
     except ValueError as exc:
-        # 当前状态不能执行这个动作，返回具体冲突原因。
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
@@ -94,24 +79,16 @@ async def approve_tool(
     description=(
         "理解追加指令为什么有时要等审批处理完才出现。\n\n"
         "先在已完成的会话里试。到 `events` 里找 `data.kind` 为 `steer` 的 `user/message`，确认 `data.content` 是你补充的要求。\n\n"
-        "源码入口 `runtime.py → AgentLoop._pop_input`。"
+        "源码入口 `runtime.py → ReactLoopAgent.claim`。"
     ),
 )
-# 学习怎样给原任务追加要求，以及为什么它有时不能马上回复。
-# 比如报告正等审批，你补一句“只保留结论”。steer 先把话放到队尾，循环仍会优先处理待审批的工具。
-# 看 AgentLoop.run 中 _pop_input 的位置。只有走到这里才会取出新要求，模型正在生成的文字不会被中途打断。
-async def steer_tool(session_id: str, req: SteerRequest) -> dict:
-    # 旧会话可能不存在或编号不正确。
+# 试试任务暂停时再补一句话。新要求先排队，旧的写入仍要单独审批。
+async def steer(session_id: str, req: SteerRequest) -> dict:
     try:
-        # 重新驱动循环，尚未解决的工具调用优先于新输入。
-        return await get_runtime().service("agents").steer(session_id, req.content)
-    # 本地找不到这段会话的历史文件。
+        return await getRuntime().service("agents").steer(session_id, req.content)
     except FileNotFoundError as exc:
-        # 返回未找到，提醒调用者检查路径里的编号。
         raise HTTPException(status_code=404, detail="Session 不存在") from exc
-    # 参数格式或当前进度不满足这一步的要求。
     except ValueError as exc:
-        # 当前状态不能执行这个动作，返回具体冲突原因。
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
@@ -121,24 +98,16 @@ async def steer_tool(session_id: str, req: SteerRequest) -> dict:
     description=(
         "比较同一次运行中，开发者排错要看的记录和模型回答要用的消息。\n\n"
         "在 `events` 里找到 `step/paused`，看看 `messages` 里有没有它。审批前后再对比 `pending_tool_calls`。\n\n"
-        "源码入口 `session.py → Session.derive_messages`。"
+        "源码入口 `session.py → Session.deriveMessages`。"
     ),
 )
-# 学习程序怎样从完整日志中挑出模型需要读的消息。
-# 例如审批暂停要留给人排错，但模型只需要读问题、回答和工具结果。session.py 的 derive_messages 负责挑选。
-# 再看 pending_tool_calls 如何按编号找出只有请求还没有结果的工具。这就是稍后要继续处理的工作。
-def inspect_run(session_id: str) -> dict:
-    # 查记录时不需要重新启动任务。
+# 想知道文件到底写了没有？用同一个调用编号找 tool/call 和 tool/result，再看结果有没有报错。
+def getSession(session_id: str) -> dict:
     try:
-        # 只读取已有内容，不向模型追加问题。
-        return get_runtime().service("agents").inspect(session_id)
-    # 本地找不到这段会话的历史文件。
+        return getRuntime().service("agents").inspect(session_id)
     except FileNotFoundError as exc:
-        # 返回未找到，提醒调用者检查路径里的编号。
         raise HTTPException(status_code=404, detail="Session 不存在") from exc
-    # 参数格式或当前进度不满足这一步的要求。
     except ValueError as exc:
-        # 请求参数有误，把原因返回给调用者核对。
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
@@ -147,20 +116,80 @@ def inspect_run(session_id: str) -> dict:
     summary="插件写在前面，为什么反而最后才启动？",
     description=(
         "看一个插件怎样找到自己要用的模型、工具和会话服务。\n\n"
-        "对照 `build_runtime` 中的排列和 `plugins` 的实际顺序。找出 `fake-llm-provider`，再到 `services` 里找它提供的 `llm`。\n\n"
+        "对照 `buildRuntime` 中的排列和 `plugins` 的实际顺序。找出 `fake-llm-provider`，再到 `services` 里找它提供的 `llm`。\n\n"
         "源码入口 `context.py → PluginManager.mount`。"
     ),
 )
-# 学习多个插件互相依赖时，程序怎样决定先启动谁。
-# 比如负责循环的插件排在第一，却要先有模型和工具。context.py 的 mount 会看 inject 里缺了什么。
-# 缺服务的插件先等待，等其他插件把服务登记好再试。对照 build_runtime 和返回的 plugins 就能看到顺序变化。
-def list_plugins() -> dict:
-    # 从根环境查看插件和服务注册结果。
-    context = get_runtime().context
-    # 分开展示安装者、可用服务名和支持的事件处理方式。
+# 想知道模拟模型和审批功能是谁装进去的？对照返回的插件名和服务名，看 runtime.py 的 buildRuntime。
+def listPlugins() -> dict:
+    context = getRuntime().context
     return {
         "plugins": context.plugin_names,
-        "services": context.service_keys,
+        "services": context.serviceKeys,
         "event_modes": ["emit", "waterfall", "parallel", "serial", "bail"],
         "note": "这是 Cordis 插件与服务依赖的 Python 教学简化版。",
+    }
+
+
+# 学习怎样用同一套程序组建不同的团队。先用 sales 查销售，再用 team 加入库存助手。
+# 看 children 里各自可用的工具，再关掉 monitor，确认移除计时插件不影响报告。
+@router.post("/team/run", summary="销售和库存怎样分工？关掉计时插件，报告会变吗？")
+async def teamReport(req: TeamRequest) -> dict:
+    return await runTeam(req)
+
+
+# DSH 客户端把“开会话、发消息、读记录”拆成三次调用。
+# Swagger 用同名 POST 入口演示，下面只保留本地文字聊天用到的参数。
+class SessionCreateRequest(BaseModel, extra="forbid"):
+    """传 {} 即可。教学版不指定工作区，也不复用旧会话。"""
+
+
+class TextBlock(BaseModel, extra="forbid", str_strip_whitespace=True):
+    type: Literal["text"] = "text"
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class SessionPromptRequest(BaseModel, extra="forbid"):
+    sessionId: str = Field(pattern=r"^[0-9a-f]{32}$")
+    # 同一次发送重试时沿用原编号。想追加新要求时换一个编号。
+    requestId: str = Field(min_length=1, max_length=128, pattern=r"\S")
+    mode: Literal["queue", "steer"]
+    content: list[TextBlock] = Field(min_length=1, max_length=10)
+
+
+class SessionAddress(BaseModel, extra="forbid"):
+    kind: Literal["session"] = "session"
+    sessionId: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
+class SessionPageRequest(BaseModel, extra="forbid"):
+    address: SessionAddress
+
+
+# 学习会话和提问为什么能分开。这里只分配编号，模型还没收到任务。
+@router.post("/session.create", operation_id="session.create", summary="DSH ① session.create 新建空会话")
+async def create(request: SessionCreateRequest):
+    session = await getRuntime().service("agents").create()
+    return {"sessionId": session.session_id}
+
+
+# 学习怎样往已有对话发消息。accepted 表示已接收，报告是否保存要看工具结果。
+@router.post("/session.prompt", operation_id="session.prompt", summary="DSH ② session.prompt 提问或追加要求")
+async def prompt(request: SessionPromptRequest):
+    text = "\n".join(part.text for part in request.content)
+    try:
+        await getRuntime().service("agents").prompt(request.sessionId, request.requestId, request.mode, text)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "请先用 session.create 创建会话") from exc
+    return {"accepted": True}
+
+
+# 学习怎样从历史查进度。示例一次交回全部事件，cursor 表示读到了第几条记录。
+@router.post("/session.page", operation_id="session.page", summary="DSH ③ session.page 查看这段会话的记录")
+def page(request: SessionPageRequest):
+    events = getSession(request.address.sessionId)["events"]
+    return {
+        "records": [{"type": "event", "event": event} for event in events],
+        "cursor": events[-1]["seq"] if events else 0,
+        "hasMore": False,
     }

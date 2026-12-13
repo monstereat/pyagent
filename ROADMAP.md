@@ -6,6 +6,8 @@ FastAPI、AI 框架与 RAG PostgreSQL 接入，以及主流 Agent Harness 架构
 
 ## 已完成
 
+- 2026-12-13 22:54 DSH 主流程改用上游对应的函数名，新增 session.create、session.prompt、session.page 三个本地教学入口，保留原有六条请求路径。
+- 2026-12-13 22:29 DSH 新增团队简报实验，用 Profile 和 Bundle 组合插件，展示工具计时和子 Agent 权限分工，修复工具执行权限和新建任务通知。
 - 2026-12-13 16:12 DeepAgents 学习 Demo 增加销售周报、分角色文件权限、异步任务管理和缓存对照实验，Swagger 操作步骤见模块 README。
 - 项目目录与开发约定已记录在 `CLAUDE.md`。
 - FastAPI 应用入口、`/api/v1/health` 路由和 Swagger UI 文档入口已搭建。
@@ -39,6 +41,10 @@ FastAPI、AI 框架与 RAG PostgreSQL 接入，以及主流 Agent Harness 架构
 
 ## 最近验证
 
+- 2026-12-13 22:54 DSH 编译、6 组离线测试、OpenAPI 9 个接口和 README 校验通过。验证同一请求去重、等待审批时追加要求及原有审批继续执行，未连接官方服务。
+  2026-12-13 22:29 DSH 编译及 5 组离线测试通过，覆盖插件开关、分工与越权、错误配置、事件通知和审批。已核对 OpenAPI 6 个接口及模块 README，未请求真实模型。
+- 2026-12-13 18:43 Pi 四个接口简化后，编译和 OpenAPI 检查通过。两组离线测试覆盖工具回传、重复压缩、切换分支、错误编号和单轮压缩，未请求真实模型。
+  2026-12-13 18:38 Pi、DSH、Agnes 简化主流程和学习说明。编译通过，OpenAPI 保留 14 个操作，TestClient 离线验证 Pi 工具回传、分支与压缩，DSH 和 Agnes 审批同意与拒绝，以及 Agnes 等待审批时拒绝直接恢复。未请求真实模型。
 - 2026-12-13 16:12 DeepAgents 模块编译、导入及 8 组离线测试通过。OpenAPI 中 23 个操作均可在模块 README 找到，审批恢复、搜索过滤、周报修订、后台任务和缓存已测。远端使用替身，未请求真实模型或已部署图。
 - 2026-12-12 15:47：Agnes 与 DSH 两个 Demo 的源码审查缺口补齐通过离线验证。Agnes：`compileall` + 模型替身完整流程（start→waiting_approval→approve→completed）、缺 seam 抛 SeamMissingError、reconcile 两条路径（happened=True→completed / False→cancelled）、账本篡改触发 LedgerIntegrityError、verifier 阻断空报告。DSH：`compileall` + FakeLLM 完整流程、`restrict` 作用域、事件多模式（parallel/serial/waterfall）、输出契约 value/content、`agent/request-error` 重试恢复。均未发真实 DeepSeek 请求。
 - 2026-12-12 15:39：按 DeepAgents 0.7.44 源码核对本地教学实现。脚本模型通过文件分页、覆盖与检索、子 Agent 共享文件回写、自动和主动压缩、历史工具调用修补及审批恢复。编译和 diff 检查通过，未调用真实模型。

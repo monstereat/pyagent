@@ -1,122 +1,199 @@
-# 从 Swagger 学 Pi Harness
+# 用 Pi 聊一次 React，试试怎么换个话题
 
-**先学会从一条工具调用追到下一轮模型输入，再学会让同一段历史走向两个结局。** 这个 Python Demo 用 4 个接口演示 Pi 的 Agent Loop、工具与扩展、会话树和手动压缩。第一次只读每个实验后的「看结果」，跑通后再跟源码。
+假设你刚问了两个问题。
 
-## 开始前
+> 你说：“什么是 React？”
+>
+> AI 说：“React 是一个用来搭建网页界面的 JavaScript 库。”
+>
+> 你又问：“那 Hooks 是什么？”
+>
+> AI 说：“有了 Hooks，函数组件也能记住数据。比如购物车里有几件商品。”
 
-按[项目 README](../../../README.md) 准备环境，在项目根目录启动服务。
+现在你想回到第一句回答，改问“React 和 Vue 有什么区别？”，又舍不得删掉刚才关于 Hooks 的解释。
+
+**这个练习就教你怎么把两段对话都留下来。** 做完以后，你还能看出 AI 下次回答时会读到哪一段。
+
+## 打开练习
+
+服务已经启动的话，直接打开 [Swagger](http://127.0.0.1:6660/docs)，找到 **Pi Harness 学习 Demo**。里面有 4 个接口，按名字前面的数字往下点。
+
+<details>
+<summary>打不开 Swagger？点这里看启动方法</summary>
+
+先按[项目说明](../../../README.md)装好依赖。在项目根目录运行下面的命令，保持终端打开。
 
 ```bash
 uvicorn app.main:app --host 127.0.0.1 --port 6660 --reload --reload-dir app
 ```
 
-打开 [Swagger UI](http://127.0.0.1:6660/docs)，展开「Pi Harness 学习 Demo」。下文省略统一前缀 `/api/v1/pi`。点 **Try it out**，把路径参数填在 Parameters 里，JSON 填在 Request body 里，再点 **Execute**。
+</details>
 
-`/run` 和 `/compact` 会请求 DeepSeek，需要配置 `DEEPSEEK_API_KEY`，会产生模型用量。查看会话和切换分支只操作本地数据。仅在本机学习，扩展代码拥有进程权限。
+每次先点 **Try it out**。有请求框时，把框里原来的内容全部换成下面的例子，再点 **Execute**。往下滚到 **Response body** 看结果。
 
-| 顺序 | 接口 | 要回答的问题 |
-|---|---|---|
-| 1 | `POST /run` | 谁决定调用工具，结果怎么回到模型？ |
-| 2 | `GET /sessions/{session_id}` | 哪些历史属于当前分支？ |
-| 3 | `POST /sessions/{session_id}/compact` | 旧记录还在，模型为什么可以少读？ |
-| 4 | `POST /sessions/{session_id}/branch` | 回到过去后，什么时候才长出新分支？ |
+提问和写摘要会调用 DeepSeek，需要配置 `DEEPSEEK_API_KEY`，会产生模型用量。查看记录和切换话题只读写本地文件。
 
-## 1. POST /run · AI 要查资料时，程序怎样查完再让它回答？
+## 1. 提问两次，让 AI 知道你在聊 React
+
+打开 **1. 提问**（`POST /api/v1/pi/run`），先发这个问题。
 
 ```json
 {
-  "query": "请先用 read 读取 skills/pi-core/SKILL.md，再用 lookup_architecture 查询 agent-loop。最后用三句话说明一次工具调用如何结束。",
-  "max_turns": 6
+  "query": "什么是 React？请用一句话解释。"
 }
 ```
 
-**先记下两个值。** 把顶层 `session_id` 记为 S，把 `session.leaf_id` 记为 A。确认 A 对应一条已经给出最终回答、没有待执行工具的 assistant 消息，后面从这里分叉。
+返回的内容很长。先看 `reply`，这里就是 AI 的回答。然后找到最外面的 `session_id`，复制引号里面的内容。
 
-**看结果。** 在 `tool_calls` 里找 `read` 的 `args.path` 和 `result_preview`，确认 `is_error` 为 `false`。再拿 `tool_call_id` 去 `session.active_branch` 找同一次调用。通常能看到下面四条记录，一次用户提问可以包含多轮模型调用。
+**这就是聊天编号。** 以后想接着聊，都用这个编号。你可以把它理解成微信里的一个聊天窗口。
+
+留在这个接口，把请求框换成下面的内容。把中文占位文字换成刚复制的编号，保留双引号。
+
+```json
+{
+  "session_id": "粘贴刚才的聊天编号",
+  "query": "那 Hooks 是什么？请用购物车举例。"
+}
+```
+
+再点一次 **Execute**。第二个问题里没写 React，程序会把第一次问答也交给模型。模型看到前文，就知道你说的是 React Hooks。
+
+如果忘了填 `session_id`，程序会另开一个聊天窗口。下一步就找不到两次提问了。
+
+## 2. 看看程序到底记住了什么
+
+打开 **2. 查看对话**（`GET /api/v1/pi/sessions/{session_id}`）。
+
+在 `session_id` 输入框里粘贴同一个聊天编号。这次不用加引号，也不用写 JSON。点 **Execute**。
+
+在返回结果里找到 `active_branch`。它列出了你现在这条聊天记录。顺着读，应该能找到刚才关于 React 和 Hooks 的两次问答。
+
+**现在做一件事，方便稍后换话题。** 在 `active_branch` 里找到 AI 对“什么是 React？”的第一句完整回答。它看起来大概像这样，下面只展示要看的部分。
+
+```json
+{
+  "id": "7ef23a10",
+  "message": {
+    "role": "assistant",
+    "content": "React 是一个用来搭建网页界面的 JavaScript 库。"
+  }
+}
+```
+
+复制这条回答的 `id`。上面的 `7ef23a10` 只是示例，你的编号会不同。
+
+现在手里有两个编号。**聊天编号**用来打开整段对话，**回答编号**用来选中其中一句话。第 4 步会同时用到它们。
+
+## 3. 让 AI 少读一点，看看原话还在不在
+
+打开 **3. 把旧对话写成摘要**（`POST /api/v1/pi/sessions/{session_id}/compact`）。只填聊天编号，点 **Execute**。
+
+这一步解决的问题很简单。聊了几十轮以后，每次追问都要重读前面几十轮，很费地方。能不能把前面聊过的事写成一段简短的笔记？
+
+看返回的 `summary`。在这个例子里，程序只拿第一轮关于 React 的问答去写摘要。最近关于 Hooks 的整轮问答保留原话。
+
+| 下次提问时 | 模型会读到什么 |
+| --- | --- |
+| 压缩前 | React 的原始问答，接着是 Hooks 的原始问答 |
+| 压缩后 | React 的摘要，接着是 Hooks 的原始问答 |
+
+**原话还在吗？** 再点第 2 个接口，在 `all_entries` 里搜“什么是 React”。你仍然能找到它，所以第 4 步还能回到那句话。
+
+想确认模型会先读摘要，可以对照两个值。第 3 步返回的 `compaction_entry_id` 是摘要的编号。第 2 步返回的 `next_context_ids` 是下次要读的历史编号清单，排在第一位的应该就是这份摘要。
+
+如果返回 409，先检查两次提问是不是用了同一个聊天编号。只有一轮时，程序需要保留这一轮，没有更早的对话能拿去写摘要。
+
+## 4. 回到第一句回答，换个问题
+
+打开 **4. 选一句旧回答**（`POST /api/v1/pi/sessions/{session_id}/branch`）。
+
+上面的 `session_id` 输入框填**聊天编号**。下面的请求框填第 2 步保存的**回答编号**。
+
+```json
+{
+  "entry_id": "粘贴 AI 第一次解释 React 那条回答的 id"
+}
+```
+
+点 **Execute**。现在只是把聊天位置退回到了 AI 刚解释完 React 的时候。你还没提出新问题。
+
+回到 **1. 提问**，继续用原来的聊天编号。
+
+```json
+{
+  "session_id": "粘贴原来的聊天编号",
+  "query": "React 和 Vue 有什么区别？请用一句话说明。"
+}
+```
+
+这时，同一句回答后面就有了两种聊法。
 
 ```text
-user        提出问题
-assistant   提出工具调用，tool_calls 里有 id
-tool        用 tool_call_id 关联请求，带回工具结果
-assistant   根据结果回答，或提出下一次调用
+你问：什么是 React？
+AI 答：React 是一个用来搭建网页界面的 JavaScript 库。
+    ├── 原来的追问：那 Hooks 是什么？
+    └── 现在的追问：React 和 Vue 有什么区别？
 ```
 
-`events` 记录本次运行的时间顺序。对照 `turn_start`、`tool_execution_start`、`tool_execution_end` 和下一次 `turn_start`。同轮多个工具可并发执行，用 ID 配对比看数组位置可靠。模型可能跳过工具，若没看到调用，缩小问题只要求读文件再试。`max_turns` 允许 1 到 12，达到上限也可能返回 200。
+再用 **2. 查看对话** 查一次。搜下面两个字段，看看有什么不同。
 
-**跟源码。** [demo.py](demo.py) 的 `run_demo` 装配资源。[runtime.py](runtime.py) 的 `PiAgentRuntime.run` 每轮重建上下文，执行工具后把 `ToolMessage` 写回 Session，下一轮模型才有结果可读。没有工具调用时结束。
+| 字段 | 你应该看到什么 |
+| --- | --- |
+| `active_branch` | 先问 React，再问 Vue。中间没有问 Hooks 的那句话 |
+| `all_entries` | 两个追问都在，关于 Hooks 的回答也没丢 |
 
-## 2. GET /sessions/{session_id} · 同一段对话有多个版本，下一轮会沿哪条聊？
+这就是 **Pi 的会话树**。每条消息都记着自己接在哪句话后面。程序从你当前聊到的位置往前找，就能挑出这次该读的对话。
 
-先再调一次 `POST /run`，让同一段对话里有第二次提问。
+想换回去？在 `all_entries` 找到 AI 解释 Hooks 的完整回答，把它的 `id` 交给第 4 个接口，就能从那里继续聊。
 
-把下面的占位文字换成 S。省略 `session_id` 会新开会话，后面就没有两轮可压缩。
+---
+
+## 想看懂代码，再做一个小实验
+
+刚才问 React，AI 可能直接就答了。要看清楚**什么时候在问模型，什么时候真的执行工具**，重新打开 **1. 提问**。这次不带聊天编号，单独开一段对话。
 
 ```json
 {
-  "session_id": "替换为第一次返回的 session_id",
-  "query": "请调用 inspect_pi_extension，告诉我这个扩展能做什么。"
+  "query": "请调用 lookup_architecture 查询 agent-loop 这张知识卡，然后用一句话告诉我卡片讲了什么。"
 }
 ```
 
-**看结果。** 记下第二次的 `session.leaf_id` 为 B。对照 `tool_calls` 和 `extension_audit.tool_calls`，前者有调用参数与结果预览，后者记录名称、错误标记和结果长度。`extension_audit.events_seen` 是扩展收到的事件名。
+在返回结果里搜 `tool_calls`。如果找到 `lookup_architecture`，而且 `is_error` 是 `false`，说明程序确实查了卡片。若最外层的 `tool_calls` 是空列表，这次模型直接回答了，没有执行工具。
 
-现在打开 GET 接口，填 S，无请求体。`all_entries` 包含整棵树，`active_branch` 是从根到 `leaf_id` 的路径。找到 A 后面的第二条用户提问，它的 `parentId` 应等于 A。GET 直接返回这些字段，`/run` 则把它们包在 `session` 里。
+假设模型查了一次卡片就答完了，你只发了一次请求，程序却问了模型两次。
 
-**跟源码。** [resources.py](resources.py) 的 `discover_skills` 只列出名称、描述和路径，[技能正文](assets/skills/pi-core/SKILL.md) 要靠 [tools.py](tools.py) 的 `read_file` 读取。[extensions.py](extensions.py) 的 `register_tools` 提供新工具，`augment_context` 临时补充系统提示，`before_tool_call` 可以拦截写入。临时提示不会成为会话树里的新消息。
+| 顺序 | 谁在做什么 | 对应代码 |
+| --- | --- | --- |
+| ① | 程序第一次问模型。模型说“帮我查这张卡” | [调用模型](runtime.py#L129) |
+| ② | 程序把模型的要求记在聊天记录里。此时还没查卡 | [保存模型的回复](runtime.py#L94) |
+| ③ | Python 从本地知识卡里查出内容 | [执行工具](runtime.py#L191) |
+| ④ | 程序把查到的内容放回聊天记录 | [保存工具结果](runtime.py#L105) |
+| ⑤ | 程序带着卡片内容再问一次模型。这次模型给出答案 | [回到循环开头](runtime.py#L78) |
 
-**怎么读 [pi-core 技能文件](assets/skills/pi-core/SKILL.md)**
+读 [runtime.py](runtime.py#L78) 时，先分清下面两行。
 
-先看两条 `---` 之间的 `name` 和 `description`，它们回答「这是什么技能、何时使用」。再看正文前三项的分工。模型适配层负责收发消息，Agent Loop 决定何时执行工具，外层应用把会话、文件和技能接起来。
+```python
+# 问模型。它可能给出答案，也可能请程序帮它查资料。
+reply = await self.streamAssistantResponse(messages)
 
-正文里的箭头可以拿来对照 `PiAgentRuntime.run`。例如 `append tool results` 对应 `self.session.append_message(tool_result)`。正是这一步让下一轮模型读到查询结果。末尾的限制说明提醒模型区分这个教学项目和上游能力，提到的排队机制并未全部在本地实现。
-
-## 3. POST /sessions/{session_id}/compact · 怎样把旧对话缩成摘要，又保留最后一轮原话？
-
-填 S，无请求体。当前分支至少要有两条用户消息，只有一条时返回 409。一次提问里连续调用多个工具也只算一条用户消息。
-
-**看结果。** `summary` 是旧历史的摘要，`first_kept_entry_id` 指向第二次提问，`compaction_entry_id` 是新追加的摘要节点。再用 GET 查 S，A 和 B 仍在，`entry_count` 还多了 1。
-
-**跟源码。** 在 [session.py](session.py) 对照 `get_branch → get_active_entries → build_context_messages`。分支展示保留原记录，后续模型请求使用摘要加保留段。Swagger 没有单独返回完整模型输入，想看实际消息可在 [runtime.py](runtime.py) 调用 `_stream_assistant` 前查看 `request_messages`。
-
-## 4. POST /sessions/{session_id}/branch · 回到上一条回答重新问，原来的对话会丢吗？
-
-路径填 S，请求体填第一轮的 A。不要填工具调用 ID，也不要选还在等工具结果的 assistant 消息。
-
-```json
-{
-  "entry_id": "替换为第一轮的 leaf_id"
-}
+# 把模型刚才说的话记下来。这一行只保存消息。
+self.session.appendMessage(reply)
 ```
 
-**先观察再追问。** 此时 `leaf_id` 回到 A，`entry_count` 不变，B 只在 `all_entries` 中。再发一次 `POST /run`。
+**那什么时候停？** 模型把这次回复发完，`streamAssistantResponse` 就返回。程序接着看 `reply.tool_calls`。如果里面有任务，就执行工具，再问模型。如果没有，整次提问就结束了。为了防止一直重复，默认最多问模型 6 轮。
 
-```json
-{
-  "session_id": "替换为原来的 session_id",
-  "query": "换个角度，只讲工具调用失败时如何把错误交回模型。"
-}
-```
+## 想改代码时，再按问题找文件
 
-再次 GET，找出两条 `parentId` 都为 A 的用户消息，只有新问题出现在当前分支。想回到另一条路径，可用同一个分支接口传 B，或传前面保存的摘要节点 ID。找不到会话或节点时检查 404 和所用的 ID。
+| 你想弄明白什么 | 从哪里看起 |
+| --- | --- |
+| Swagger 点了执行，哪个函数先收到请求？ | [demo.py](demo.py) 的 `prompt`、`getSession`、`compact`、`branch` |
+| 工具查到的资料怎么交回模型？ | [runtime.py](runtime.py) 的 `Agent.runLoop` |
+| 为什么新对话里没带上 Hooks 那个问题？ | [session.py](session.py) 的 `getBranch` 沿着每条消息的 `parentId` 往前找 |
+| 哪些话写成摘要，哪些保留原文？ | [session.py](session.py) 的 `prepareCompaction` 和 `buildContextEntries` |
+| 知识卡的答案是从哪里来的？ | [tools.py](tools.py) 的 `lookup_architecture`，卡片内容写在本地 |
+| 模型怎么知道有哪些技能？ | [resources.py](resources.py) 的 `loadSkills` 先列出目录，需要时才用 `read` 读[技能正文](assets/skills/pi-core/SKILL.md) |
+| 谁能在写文件之前叫停？ | [extensions.py](extensions.py) 的 `onToolCall` 会检查写入路径 |
 
-## 学到哪里算掌握
+这是 Python 教学版。聊天记录保存在项目的 `.tmp/pi-demo/sessions/`，练习笔记在 `.tmp/pi-demo/workspace/`。切换对话分支只影响聊天记录，不会撤销已写入的文件。摘要要手动触发，最多读取旧对话的前 24000 个字符。
 
-能用 A、B 和摘要节点解释「磁盘保存了什么、当前选中了什么、下一次模型读到什么」，就抓住了这个 Demo 的核心。再做一个文件练习，让模型先 `write` 到一个新的 `workspace/` 文件，再 `read` 读回。文件在 `.tmp/pi-demo/workspace/`，同名写入会覆盖，切换分支不会还原文件。会话在 `.tmp/pi-demo/sessions/`，JSONL 记历史，`.state.json` 记当前叶子。
-
-**实现边界。** 压缩只手动触发，旧文本最多送前 24000 个字符，`tokens_before` 用字符数除以 4 粗估。模型内部按片段读取，但 HTTP 一次返回 JSON，没有 SSE、执行中插话、中止或后续任务队列。也没有完整 CLI、命令扩展、Shell、多模型认证和崩溃恢复。
-
-下一步去看 [DeepSeek Harness](../deepseek_harness/README.md) 怎样用事件日志还原消息，或对照 [DeepAgents](../deepagents/README.md) 的自动压缩。
-
-## 延伸阅读 · 上游源码
-
-建议按这个顺序读上游源码：
-
-1. [How Pi Works](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/how-pi-works.md)：先看全局请求链路。
-2. [Agent Loop](https://github.com/earendil-works/pi/blob/main/packages/agent/src/agent-loop.ts)：看模型响应、工具调用和下一轮如何衔接。
-3. [Agent](https://github.com/earendil-works/pi/blob/main/packages/agent/src/agent.ts)：看状态、事件订阅、steer/followUp 和生命周期。
-4. [Session Manager](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/session-manager.ts)：看 JSONL、parentId、分支和上下文投影。
-5. [Agent Session](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/agent-session.ts)：看 Agent Core 如何和 Session、资源、工具、Compaction 组合。
-6. [Compaction](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/compaction/compaction.ts)：看上下文压缩。
-7. [Extensions](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md) 和 [Skills](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/skills.md)：看扩展机制。
-
-如果要继续研究进程崩溃后的持久执行，再单独阅读 [pi-durable](https://github.com/earendil-works/pi/tree/main/packages/durable)；它是另一套更强调原子提交和 Durable Task 的实验性运行时。
+对照 Pi 原版时，可以先看 [Agent 循环](https://github.com/earendil-works/pi/blob/main/packages/agent/src/agent-loop.ts) 和 [会话管理](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/session-manager.ts)。本地示例沿用了部分函数名，参数和实现有所简化。
