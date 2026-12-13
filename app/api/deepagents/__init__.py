@@ -1,25 +1,25 @@
-# 汇总基础、进阶、执行和质量示例的 API 路由。
+# 这里把本目录的实验接入主应用，实际请求从 demo.py 进入。
 """DeepAgents learning demo."""
 
-# 从 `.demo` 导入 `router`。
+# 用基础示例的路由作为总入口，其他示例共用它的路径前缀。
 from .demo import router
-# 从 `.advanced` 导入 `router`。
+# 引入需要保存进度和等待审批的接口。
 from .advanced import router as advanced_router
-# 从 `.extra` 导入 `router`。
+# 引入命令执行和远程任务示例。
 from .extra import router as extra_router
-# 从 `.quality` 导入 `router`。
+# 引入验收、工具配置和历史压缩实验。
 from .quality import router as quality_router
-# 从 `.patterns` 导入 `router`。
+# 引入跨会话共享与子任务回写实验。
 from .patterns import router as patterns_router
 
-# 把该路由器下的接口并入当前路由器。
+# 将开始和恢复放在同一个 DeepAgents 分组。
 router.include_router(advanced_router)
-# 把该路由器下的接口并入当前路由器。
+# 让 Swagger 可以单独测试命令和后台任务。
 router.include_router(extra_router)
-# 把该路由器下的接口并入当前路由器。
+# 让验收和压缩实验沿用主路由前缀。
 router.include_router(quality_router)
-# 把该路由器下的接口并入当前路由器。
+# 接入最后两个状态实验。
 router.include_router(patterns_router)
 
-# 将构造列表保存到 `__all__`。
+# 明确这个包只对外公开 router，其他实现留在模块内部。
 __all__ = ["router"]

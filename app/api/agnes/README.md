@@ -1,188 +1,131 @@
-# Agnes Harness 八二原则 Demo
+# 从 Swagger 学 Agnes Harness
 
-本目录用 Python 教学复现 Agnes Harness（AGH）最值得学习的架构边界。它不是官方 AGH SDK，也不是 TypeScript 源码移植；Demo 沿用 PyAgent 已有的 FastAPI + LangChain + DeepSeek 环境，只复现最重要的运行时思想。
+**先学会分辨三种暂停。** 等你决定能不能写，用 `approve`。执行失败、原因已解决，用 `resume`。写操作可能已发生、结果却没记下来，先核实事实，再用 `reconcile`。这个 Python Demo 用一份销售报告演示可恢复工作流。
 
-> 安全提示：审批接口没有用户身份认证，只适合本机学习环境。不要将服务暴露到公网，也不要直接接入真实业务写工具。
+## 开始前
 
-## 1. 先建立正确的心智模型
+按[项目 README](../../../README.md) 准备环境，在项目根目录启动服务。
 
-AGH 不只是“模型 + 工具 + Agent Loop”。它把业务执行、运行时控制和能力装配拆开：
+```bash
+uvicorn app.main:app --host 127.0.0.1 --port 6660 --reload --reload-dir app
+```
 
-- Host：装配模型、工具、审批、持久化和运行环境。
-- Core：掌握执行权威，负责状态推进、工具授权、审批、事件事实和恢复。
-- Loop：可替换的业务执行策略，决定当前任务下一步做什么。
-- Tool Runtime：统一执行入口，处理工具策略、并发/取消、审批和结果记录。
-- Ledger / Checkpoint：保存已经发生的事实和可恢复的执行位置。
-- Plugin / Provider：把 Loop、工具、模型适配器等能力接入 Host。
+打开 [Swagger UI](http://127.0.0.1:6660/docs)，展开「Agnes Harness 学习 Demo」。下文省略统一前缀 `/api/v1/agnes`。点 **Try it out**，把路径参数填在 Parameters 里，JSON 填在 Request body 里，再点 **Execute**。
 
-最重要的一句话：**Loop 可以决定业务怎么走，但不能绕过 Core 自己决定工具有没有权限、状态是否持久化、失败后能不能重放。**
+`/run` 的起草阶段会调用 DeepSeek，需要配置 `DEEPSEEK_API_KEY`。从起草阶段恢复也可能产生模型用量。销售数据是本地样例，`publish_report` 只写本地文件。审批没有身份认证，仅在本机学习。
 
-## 2. 核心架构图
+| 顺序 | 接口 | 使用时机 |
+|---|---|---|
+| 1 | `POST /run` | 新建任务，生成待审草稿 |
+| 2 | `GET /runs/{run_id}` | 随时检查进度与事件 |
+| 3 | `POST /runs/{run_id}/approve` | `waiting_approval` 时批准或拒绝 |
+| 4 | `POST /runs/{run_id}/resume` | 检查恢复条件，或从可恢复的失败继续 |
+| 5 | `POST /runs/{run_id}/reconcile` | 发布结果为 `unknown`，人工查清之后 |
 
-    用户 / FastAPI
-          |
-          v
-    Host（组装入口）
-      |-- Plugin Registry：注册 Loop 与 Tools
-      |-- Model Provider：DeepSeek
-      |-- Tool Registry：声明工具与 effect
-      |
-      v
-    Core Runtime（控制权威）
-      |-- Run State / Checkpoint
-      |-- Event Journal
-      |-- Decision / Approval
-      |-- Tool Runtime（策略、审批、执行、结果记录）
-      |
-      v
-    Selected Loop（本 Demo: Workflow Loop）
-      |-- 读取模拟业务证据
-      |-- 生成分析报告
-      |-- 请求发布审批
-      |-- 恢复并发布报告
-      |
-      v
-    Tool Handlers（只允许注册的工具）
+**第一遍跑 1 → 2 → 3 → 2 即可。** 后两个接口属于异常分支。想亲眼看一次保护机制，可以在第 3 步前先试第 4 步，预期返回 409。
 
-    SQLite：Run / Events / Decisions / Effects
-    本地文件：生成的报告
+## 1. POST /run · 找到工作流停下的位置
 
-## 3. 一次任务如何执行
+```json
+{
+  "query": "分析示例店铺本周销售额下降的原因。请把事实、推测和待验证事项分开，生成待审核报告。"
+}
+```
 
-1. Host 安装 Demo Plugin，注册 Workflow Loop 和两个工具。
-2. Core 创建 Run，记录所选 Loop 的 id/version 和初始状态。
-3. Workflow Loop 读取模拟业务数据，Core 通过 Tool Runtime 调用只读工具。
-4. Loop 调用模型生成报告，并把阶段结果写入 Checkpoint。
-5. Loop 准备 publish_report 调用，先持久化 invocation_id、工具名和参数。
-6. Tool Runtime 发现这是写操作且没有审批，返回 approval_required；Run 进入 waiting_approval。
-7. 用户批准后，Core 记录 Decision，再从同一个 Checkpoint 恢复。
-8. Tool Runtime 只执行原来那一次 invocation；结果进入 Effects，Loop 继续到 completed。
+记下顶层 `run_id` 为 R。后面所有路径参数都填 R。正常情况下 `status` 是 `waiting_approval`，在同一个响应中按顺序找下面三个字段。
 
-注意：用户批准的是一个精确的工具调用，不是给 Agent 永久开放写权限。审批通过也不代表模型可以改参数后再执行另一个调用。
+| 字段 | 如何判断 |
+|---|---|
+| `state.data.evidence` | 样例销售额从 100000 降至 82000，降幅 18% |
+| `state.data.draft` | 模型写出的草稿，核对有没有把库存和转化率的变化直接当成确定原因 |
+| `state.pending_tool_call` | `name` 为 `publish_report`，`args.content` 是准备写入的正文，`invocation_id` 标识这一次发布 |
 
-## 4. 必须掌握的五个设计
+**跟源码。** 从 [demo.py](demo.py) 的 `get_host` 进入 [runtime.py](runtime.py)。`AgnesHost` 装配工具、工作流和审批服务，`AgnesCore.start` 创建任务，`AgnesWorkflowLoop.step` 根据 `state.index` 选下一步。只有起草阶段用模型，执行顺序由代码决定。
 
-### 4.1 Loop 与 Core 分离
+```text
+index 0  取证据 → 1  起草 → 2  准备发布，等待审批
+                            ├─ 拒绝 → cancelled
+                            ├─ 结果未知 → waiting_reconciliation
+                            └─ 写入成功 → 3  提请结束 → Core 验收
+```
 
-Loop 是可替换的业务策略，例如默认对话 Loop、固定 Workflow Loop 或领域专用 Loop。Core 不需要理解每种 Loop 的业务步骤，只要求它遵守统一的创建、推进、Checkpoint 和恢复合同。
+## 2. GET /runs/{run_id} · 分清进度和过程
 
-为什么这样做：业务执行方式变化时，不必重写工具授权、事件记录和恢复机制。
+填 R，无请求体。`state.index` 为 2 表示下一步是处理发布。此时前两步已经做完，草稿可直接从检查点取回。
 
-### 4.2 Host 是组合根，不是业务 Agent
+**看结果。** 在 `events` 中依次找 `tool_call_prepared`、`tool_approval_required`、`run_parked`。记下发布的 `invocation_id`，后面用它区分读数据和写报告的事件。`integrity_ok` 表示事件哈希链校验结果，无法证明文件现在仍在磁盘。
 
-Host 根据配置把 Loop Provider、Model Provider、Tool Runtime、Approval Seam、Persistence Provider 等装配成运行环境。会话选择哪个 Loop，应固定记录 id/version，恢复时不能悄悄换成另一个版本。
+**跟源码。** [store.py](store.py) 的 `RunStore.get_run` 按顺序读取事件，取最后一条带 `payload.state` 的记录作为当前进度。Checkpoint 就是这份能接着执行的快照，事件日志还保留了到达这里的过程。SQLite 文件位于 `.tmp/agnes-demo/runtime.sqlite3`。
 
-为什么这样做：同一个运行时可以服务不同业务；插件可以替换能力，但不能因此获得 Core 的控制权。
+## 3. POST /runs/{run_id}/approve · 批准后会自动继续
 
-### 4.3 Tool Runtime 是副作用边界
+确认草稿内容和发布调用后，填 R，选择一次授权。
 
-Loop 不直接调用工具函数。所有工具调用都经过统一 Runtime：
+```json
+{
+  "approve": true,
+  "grant": "allowed-once"
+}
+```
 
-- 先检查工具是否注册。
-- 根据 effect 元数据区分只读和写操作。
-- 写操作按策略要求审批。
-- 执行后记录结果，使用 invocation_id 做幂等关联。
+**看结果。** 正常返回 `completed`，`state.index` 为 3，`state.pending_tool_call` 已清空。按 `state.data.published.path` 打开 `.tmp/agnes-demo/reports/{run_id}.md`。再 GET，对照发布调用的 `approval_decided → effect_intent → effect_settled`，最后应有 `run_completed`。无需再点 `resume`。
 
-为什么这样做：模型只提出候选调用，不能靠生成一段文本就获得执行权限。
+**拒绝实验。** 另起一个 Run 会再次调用模型。使用新的 R 提交下面的请求，预期 `cancelled`，本次没有发布文件。对已结束的 Run 重复审批会返回 409。
 
-### 4.4 Checkpoint + Event Journal
+```json
+{
+  "approve": false
+}
+```
 
-Checkpoint 保存“下一步从哪里继续”；Event Journal 保存“之前实际发生了什么”。
+**跟源码。** [tools.py](tools.py) 的 `ToolRuntimeExecution.dispatch` 检查针对该 `invocation_id` 的授权，消耗一次性决定，先记执行意图，再调用写文件函数。已有 `settled` 结果时复用结果。`allowed-session` 和 `allowed-permanent` 也按调用 ID 查询，另校验工具定义摘要，不能当作跨 Run 的通行证。
 
-例如：阶段完成、审批请求、审批答复、工具开始、工具完成、Run 结束。恢复时读取 Checkpoint 继续推进，而不是把整段对话重新发给模型猜测当前进度。
+回到 `AgnesCore.advance`，Loop 返回 `turn-ended` 后，`default_verifier` 还会检查 `data.published` 是否有值，才决定 `completed` 或 `blocked`。这个检查不会重新打开文件。
 
-两者不能互相替代：只有事件没有可恢复状态，重建成本高；只有状态没有事件，难以审计和定位故障。
+## 4. POST /runs/{run_id}/resume · 恢复能继续的阶段
 
-### 4.5 Extension 与 Seam 不一样
+填 R，无请求体。先 GET 确认顶层 `status`。不要对仍在执行中的任务并发点恢复。
 
-- Extension：可选扩展，例如工具、Hook、Skill、UI 贡献。
-- Seam：运行时必需能力的实现边界，例如审批、持久化、沙箱、计费。
+| 当前情况 | 预期结果 |
+|---|---|
+| `waiting_approval`，还没有决定 | 409。恢复不会授权写入，回第 3 步 |
+| `failed`，`state.index` 为 1 | 查看 `run_failed` 的 `payload.error`，解决起草失败的原因后再恢复。成功会回到待审批，沿用原证据和 R |
+| `waiting_reconciliation`，结果仍未知 | 仍然等待人工核对，不会主动重写 |
+| `completed`、`cancelled` 或 `blocked` | 409。这些状态不能继续 |
 
-缺少必需 Seam 应明确失败，不能静默跳过审批或持久化。插件注册一个工具，也不代表它可以替换 Core 的授权机制。
+HTTP 200 也可能带 `status: failed`。若启动时就返回 503 且没有 R，先检查服务配置，解决后重新发起任务。路径中的 R 找不到时返回 404。
 
-## 5. 本 Demo 实现了什么
+## 5. POST /runs/{run_id}/reconcile · 确认已经发生的事实
 
-| 文件 | 职责 | 学习重点 |
-| --- | --- | --- |
-| runtime.py | Host、Plugin、Loop Registry、Core Runtime、Workflow Loop | 装配与执行权分离 |
-| tools.py | Tool Registry、Tool Runtime、工具 effect 和审批策略 | 所有副作用统一过 Runtime |
-| store.py | SQLite Run、Checkpoint、Event、Decision、Effect | 持久化与恢复 |
-| demo.py | FastAPI 接口 | 启动、审批、恢复、查看事件 |
-| README.md | 架构地图、运行说明和源码阅读路线 | 建立整体认知 |
+只在 `waiting_reconciliation` 且发布调用出现 `effect_unknown` 时使用。正常成功路径不会经过这里，Swagger 也没有模拟故障的开关。可以在已完成的 Run 上检查 409，无需破坏文件来制造故障。
 
-当前 Workflow 是固定阶段：collect_evidence → draft_analysis → publish_report → completed。业务数据是本地模拟数据，不会连接真实电商系统。报告只写入项目的 .tmp/agnes-demo/reports/ 目录。
+**为什么要核对？** 文件可能已经写好，记录结果时却出了错。先用 R 找到报告，核对内容和这次调用是否一致。证据不足就保留等待状态。
 
-## 6. 运行方式
+确认已经写入时提交下面的请求。系统补记结果，`state.data.published.reconciled` 为 `true`，再进入结束检查，不会重新写文件。这条路径可能没有 `published.path`。
 
-沿用项目根目录 .env 中的 DeepSeek 配置：
+```json
+{
+  "happened": true
+}
+```
 
-- DEEPSEEK_API_KEY：必填。
-- DEEPSEEK_BASE_URL：可选。
-- DEEPSEEK_MODEL：可选，默认 deepseek-chat。
+只有确认没有发生才提交下面的请求。当前实现会取消任务，不会重试发布。
 
-启动：
+```json
+{
+  "happened": false
+}
+```
 
-    uvicorn app.main:app --host 127.0.0.1 --port 6660 --reload --reload-dir app
+**跟源码。** 对照 `AgnesCore.approve`、`resume` 和 `reconcile`。前者记录决定，第二个读取已有状态继续，第三个记录已核实的结果。三者都围绕同一个 R 工作。
 
-### 启动任务
+## 学到哪里算掌握
 
-调用 POST /api/v1/agnes/run：
+能解释「已经批准、工具已经执行、结果已经记账」为什么可能发生在三个不同时间，就抓住了这个 Demo 的核心。再对照 [DeepSeek Harness](../deepseek_harness/README.md) 拒绝写入后仍能完成对话的例子，想想这两个系统各自在验收什么。
 
-    {
-      "query": "分析示例店铺本周销售额下降的原因，整理证据和建议，并生成一份待审核报告。"
-    }
+**实现边界。** 当前只有一条固定工作流。代码记录了 codec 并注册 checkpoint 模式，恢复路径没有完整格式迁移和模式切换。账本校验随查询报告结果，没有生产级并发租约、跨系统事务、独立子 Agent 或多客户端调度。不要把本地报告实验当作真实外部操作的防重复保证。
 
-正常情况下，接口会返回 waiting_approval，并带有 run_id。此时报告还没有写入。
-
-### 审批并恢复
-
-调用 POST /api/v1/agnes/runs/{run_id}/approve：
-
-    {
-      "approve": true
-    }
-
-审批通过后，Core 恢复原来的 Workflow Loop，执行原先准备好的 publish_report 调用。若拒绝则 Run 进入 cancelled。
-
-### 查看执行轨迹
-
-调用 GET /api/v1/agnes/runs/{run_id}，重点观察：
-
-- status：running / waiting_approval / completed / cancelled / failed。
-- state.index：当前 Workflow 阶段。
-- state.pending_tool_call：等待审批的原始调用。
-- events：阶段、Checkpoint、审批和工具执行事件。
-- state.data.published：报告输出路径。
-
-如果服务重启，可调用 POST /api/v1/agnes/runs/{run_id}/resume 从持久化状态继续。数据库位于 .tmp/agnes-demo/runtime.sqlite3，生成文件位于 .tmp/agnes-demo/reports/。
-
-## 7. 与 Pi、DeepAgents 的区别
-
-| 维度 | Pi | DeepAgents | Agnes Harness |
-| --- | --- | --- | --- |
-| 核心关注 | 精简 Agent Loop 与可扩展 Coding Agent | 复杂任务规划、委派与中间状态 | 可插拔运行时、Core 控制权与可恢复交付 |
-| 执行策略 | 模型驱动工具循环 | Agent Loop + Middleware / Graph 能力 | Loop Provider 可替换：默认 Loop 或业务 Workflow |
-| 扩展方式 | Tools、Extensions、Skills | Middleware、Backend、Subagents、Skills | Plugin / Provider / Seam |
-| 状态重点 | Session Tree 与 Context | Graph State / Checkpointer | Event Ledger + Checkpoint + Decision |
-| 权限边界 | Harness 工具与扩展机制 | Middleware / Backend 等能力边界 | Core 授权 + Tool Runtime + Approval Seam |
-| 适用重点 | 轻量、可定制的 Agent Runtime | 复杂多步骤 Agent 任务 | 多业务、多 Loop、可审计和可恢复的生产运行时 |
-
-不是谁替代谁：Pi 更适合学习精简 Loop；DeepAgents 更适合学习复杂任务编排；Agnes 更值得学习 Host/Core/Loop 的边界、工具副作用治理和可恢复执行。
-
-## 8. 本 Demo 没有复刻的部分
-
-为了控制在最重要的 20%，这里没有实现：
-
-- 完整 Daemon / Worker / SDK / WebSocket 多客户端体系。
-- Cordis 完整插件生命周期、热更新和包信任治理。
-- 多种 Model Provider、Tool Runtime Provider、Persistence Provider。
-- 完整账本完整性校验、并发写入租约、未知副作用结果核对。
-- Child Agent 的独立 Session、预算、事件通知和生命周期管理。
-- Sandbox、MCP、Skills、Billing、Verifier 等生产能力。
-
-SQLite 和本地文件只是教学适配，不等同于 AGH 官方 Ledger 或生产 Persistence Provider。真实外部写操作还需要幂等键、超时后的结果核对、权限审计和人工 reconciliation；不能因为 Checkpoint 回滚就假设外部副作用也回滚。
-
-## 9. 官方源码阅读顺序
+## 延伸阅读 · 上游源码
 
 1. [架构：从请求到可恢复执行](https://github.com/AgnesAI-Labs/agnes-harness/blob/main/docs/develop/architecture.zh-CN.md)：先理解 Client、Daemon、Host、Core 的职责。
 2. [Loop 合同](https://github.com/AgnesAI-Labs/agnes-harness/blob/main/packages/extension-api/src/loop.ts)：理解 Loop 如何被 Core 调度。
@@ -192,9 +135,3 @@ SQLite 和本地文件只是教学适配，不等同于 AGH 官方 Ledger 或生
 6. [Tool Runtime 合同](https://github.com/AgnesAI-Labs/agnes-harness/blob/main/packages/extension-api/src/tool-runtime.ts)：理解 Loop 与工具执行之间的边界。
 7. [Core 工具执行](https://github.com/AgnesAI-Labs/agnes-harness/blob/main/packages/core/src/execution/turn/tools.ts)：看授权、审批和工具结果如何由 Core 控制。
 8. [持久化账本](https://github.com/AgnesAI-Labs/agnes-harness/blob/main/packages/core-ledger/src/log/session-log.ts)：理解事件记录和持久化事实。
-
-## 10. 主动回忆：先回答这一题
-
-假设 Workflow Loop 认为用户已经同意了，它能不能直接调用 publish_report 的 Python 函数？
-
-请解释：**为什么工具调用必须经过 Core 的 Tool Runtime？如果 Loop 可以绕过它，会破坏哪几条生产级保障？**

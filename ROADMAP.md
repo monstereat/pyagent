@@ -22,6 +22,7 @@ FastAPI、AI 框架与 RAG PostgreSQL 接入，以及主流 Agent Harness 架构
 - 新增 `/api/v1/pi/run`、Session 查看/分支/压缩接口，并在主应用和项目 README 中挂载说明。
 - 新增 `app/api/deepseek_harness/` 学习模块，以 Python 教学复现 Cordis 风格插件装配、服务依赖、Agent API / AgentLoop 插件分离、JSONL Session Event Log、工具执行流水线和一次性审批。
 - 新增 `/api/v1/deepseek-harness/run`、审批恢复、Session 查看和插件清单接口，并在主应用和项目 README 中挂载说明。
+- 按源码审查补齐 Agnes 与 DSH 两个 Demo 的核心架构缺口：Agnes 侧（事件回放单一状态权威 + 账本哈希链、ToolRuntime 调度/授权分层、副作用三态 + 未知结果人工核对、审批 revision/consumption/授权粒度、缺 seam 报错、stop-gate verifier、checkpointMode）；DSH 侧（inject/Config/嵌套 scope、工具 value/content 输出契约 + restrict、guard + 审批 seam + executor seam + 取消信号、turn/step + inbox、pre-step/request-error、factory + initiator、system-prompt 组装、sandbox/fs 守卫、surface 投影 + 版本 + fork、事件多模式分发）。
 
 ## 进行中
 
@@ -37,6 +38,9 @@ FastAPI、AI 框架与 RAG PostgreSQL 接入，以及主流 Agent Harness 架构
 
 ## 最近验证
 
+- 2026-12-12 15:47：Agnes 与 DSH 两个 Demo 的源码审查缺口补齐通过离线验证。Agnes：`compileall` + 模型替身完整流程（start→waiting_approval→approve→completed）、缺 seam 抛 SeamMissingError、reconcile 两条路径（happened=True→completed / False→cancelled）、账本篡改触发 LedgerIntegrityError、verifier 阻断空报告。DSH：`compileall` + FakeLLM 完整流程、`restrict` 作用域、事件多模式（parallel/serial/waterfall）、输出契约 value/content、`agent/request-error` 重试恢复。均未发真实 DeepSeek 请求。
+- 2026-12-12 15:39：按 DeepAgents 0.7.44 源码核对本地教学实现。脚本模型通过文件分页、覆盖与检索、子 Agent 共享文件回写、自动和主动压缩、历史工具调用修补及审批恢复。编译和 diff 检查通过，未调用真实模型。
+- 2026-12-12 15:25：DeepAgents 学习模块改用本地装配和中间件。禁止导入官方 SDK 后模块仍可加载，OpenAPI 保留 12 个路由。脚本模型通过核心工具链、两种压缩、Rubric 修订、子图回写、审批通过与拒绝、共享 Store、Profile 与模拟远端提交。未调用真实模型或已部署图。
 - 2026-12-12 14:41：Pi Extension 工具注册和上下文 hook 已通过 FastAPI TestClient 离线验证，覆盖两轮 Agent Loop、工具审计、上下文不落盘与重名拒绝。使用模型替身，未调用 DeepSeek。
 - 2026-12-12 14:32：DeepAgents 主动压缩工具、StoreBackend、自定义状态子 Agent 和 LocalShellBackend 固定命令示例完成；`compileall`、模块导入、OpenAPI 12 个路由及本地构建／读写检查通过。未发真实模型请求，主动压缩与子 Agent 回写尚未做模型端到端验证。
 - 2026-12-11：Pi 模块的 session/resources/tools/extensions/runtime/demo、模块入口及 app/main.py 共 7 个 Python 文件通过独立语法编译检查；未执行应用导入、HTTP 冒烟或真实模型请求。

@@ -1,615 +1,757 @@
-# 用阶段索引推进证据收集、模型起草、审批与发布。
-"""Pluggable Loop + Host/Core boundary inspired by Agnes Harness."""
-# 推迟求值类型注解，使注解可引用后面才定义的类型。
+# 先沿 AgnesCore.start 找到 advance，再看 AgnesWorkflowLoop.step 每次怎样只做一个阶段。
+# 阅读下方英文说明时留意，当前实现会保存 codec 标记，恢复时实际查找的是工作流名称和版本。
+"""Pluggable Loop + Host/Core boundary inspired by Agnes Harness.
+
+Teaching corrections applied over the previous version:
+
+- Run state/status are *replayed* from the ledger; the Loop never writes a
+  final status directly. Core owns the stop-gate (verifier) and the status.
+- The Loop reports a structured outcome (running / parked / cancelled /
+  turn-ended) instead of writing ``state["status"]``.
+- Tool scheduling (``ToolRuntime``) and the authority over authorization /
+  approval / effects (``ToolRuntimeExecution``) are two layers.
+- Approval is a replaceable seam; if it is missing, Core fails loudly instead
+  of silently skipping approval.
+- Checkpoints carry a codec version so resume validates the format.
+"""
+# 把类型标注留到稍后解析，这样可以先引用后面才定义的类。
 from __future__ import annotations
 
-# 导入 `json`，供本模块调用。
+# 用 JSON 在 Python 对象和可存储的文本之间转换。
 import json
-# 导入 `uuid`，供本模块调用。
+# 为不同任务生成独立编号，后续用编号关联请求和结果。
 import uuid
-# 从 `dataclasses` 导入 `dataclass`。
+# 用字段描述一份记录，Python 会自动生成接收这些字段的构造方法。
 from dataclasses import dataclass
-# 从 `typing` 导入 `Any`、`Callable`。
+# 约定工作流创建方法、模型工厂和结束检查各自接收什么数据。
 from typing import Any, Callable
 
-# 从 `langchain_core.messages` 导入 `HumanMessage`、`SystemMessage`。
+# 将模型的任务说明和实际要处理的用户资料分开传入。
 from langchain_core.messages import HumanMessage, SystemMessage
 
-# 从 `app.api.langchain.deepseek` 导入 `get_deepseek_model`。
+# 复用项目配置创建对话模型，具体提问发生在后面的模型调用中。
 from app.api.langchain.deepseek import get_deepseek_model
-# 从 `.store` 导入 `RunStore`。
-from .store import RunStore
-# 从 `.tools` 导入 `ToolRegistry`、`ToolRuntime`、`register_demo_tools`。
-from .tools import ToolRegistry, ToolRuntime, register_demo_tools
+# 复用账本里的授权名称、存储方法和校验异常，保证审批与执行使用同一套含义。
+from .store import (
+    GRANT_ONCE,
+    GRANT_PERMANENT,
+    GRANT_REJECTED,
+    GRANT_SESSION,
+    LedgerIntegrityError,
+    RunStore,
+)
+# 引入工具目录、统一调用入口以及实际检查权限的执行层。
+from .tools import (
+    ToolRegistry,
+    ToolRuntime,
+    ToolRuntimeExecution,
+    register_demo_tools,
+)
 
-# 将文本 `agnes.workflow-demo`保存到 `LOOP_ID`。
+# 用稳定名字标明当前任务选择的工作流。
 LOOP_ID = "agnes.workflow-demo"
-# 将文本 `0.1.0`保存到 `LOOP_VERSION`。
-LOOP_VERSION = "0.1.0"
+# 将版本一起保存，恢复时能找到当初那套步骤。
+LOOP_VERSION = "0.2.0"
+# 标记检查点的数据格式，当前恢复路径没有单独校验这个标签。
+CHECKPOINT_CODEC = "agnes-workflow-v1"
 
 
-# 根据字段声明生成构造方法等基础方法。
+# 缺少必须的审批能力时用专门的错误说明配置问题。
+class SeamMissingError(RuntimeError):
+    """E_SEAM_MISSING teaching analogue: a required runtime seam is absent."""
+
+
+# 把模型调用收在一个地方，工作流只需要提交消息和取得文字。
+class ModelPort:
+    """Narrow model port handed to the Loop; the Loop never owns the adapter."""
+
+    # 宿主可以传入真实模型，也可以传入测试用的替身。
+    def __init__(self, model: Any):
+        # 记住本次实际使用的模型。
+        self._model = model
+
+    # 这里虽然叫 stream，但调用者要等到整份回答完成才会拿到文字。
+    async def stream(self, messages: list[Any]) -> str:
+        # 异步等待一次完整的模型回复。
+        response = await self._model.ainvoke(messages)
+        # 只提取模型生成的内容，其他用量信息不进入报告。
+        content = response.content
+        # 兼容模型把回答拆成多个内容块的情况。
+        if isinstance(content, list):
+            # 按原顺序拼接文本块，忽略非文字内容。
+            return "\n".join(
+                str(item.get("text", ""))
+                for item in content
+                if isinstance(item, dict) and item.get("type") == "text"
+            )
+        # 普通回答直接转成草稿文字。
+        return str(content)
+
+
+# 把审批决定的保存方式单独封装，以后可以换一套审批服务。
+class ApprovalSeam:
+    """Replaceable approval provider; the default is backed by the ledger's
+    decision register. Permanent/session grants bind to the tool definition
+    digest so a changed definition invalidates them."""
+
+    # 记录决定时需要知道具体工具及其当前授权规则。
+    def __init__(self, store: RunStore, registry: ToolRegistry):
+        # 用户作出的选择由账本保存，恢复后仍可查询。
+        self._store = store
+        # 查询当初批准的是哪份工具定义。
+        self._registry = registry
+
+    # 记录的是某次调用的决定，不是给所有同名工具放行。
+    def record(
+        self,
+        run_id: str,
+        invocation_id: str,
+        grant: str,
+        tool_name: str,
+    ) -> dict[str, Any]:
+        # 从当前目录取出目标工具声明。
+        spec = self._registry.resolve(tool_name)
+        # 若存在，算出权限相关配置的指纹，便于以后检查是否变更。
+        digest = spec.digest() if spec else None
+        # 将任务、调用、授权范围和工具指纹保存在同一条决定里。
+        return self._store.set_decision(run_id, invocation_id, grant, digest)
+
+
+# 用字段自动生成创建工作流环境所需的方法。
 @dataclass
-# 声明 `LoopContext`，把相关状态和操作放在一起。
+# 工作流每走一步都通过这个对象访问模型、工具和任务记录。
 class LoopContext:
-    # 文档字符串，说明当前类或函数的职责。
-    """Narrow ports supplied by Core; a Loop does not own persistence or tool permissions."""
+    """Narrow ports supplied by Core; a Loop does not own persistence or tool
+    permissions."""
 
-    # 声明运行标识的类型。
+    # 把本轮所有动作归到同一份报告任务下。
     run_id: str
-    # 声明模型的类型。
-    model: Any
-    # 声明`_store`的类型。
+    # 起草时通过它向模型提问。
+    model: ModelPort
+    # 保存事件和阶段进度的实际对象。
     _store: RunStore
-    # 声明工具列表的类型。
+    # 所有工具调用都先经过统一入口。
     tools: ToolRuntime
 
-    # 定义函数 `emit`，把事件交给已注册的监听器。
+    # 只想告诉外部某一步开始时，用普通事件即可。
     def emit(self, event_type: str, payload: dict[str, Any] | None = None) -> None:
-        # 调用 `record_event`。
+        # 自动带上当前任务编号，避免每一步都手动传入。
         self._store.record_event(self.run_id, event_type, payload)
 
-    # 定义函数 `checkpoint`，保存当前运行状态与阶段事件。
+    # 阶段结束时需要保存下次可以直接接着执行的完整数据。
     def checkpoint(
-        # 声明参数`self`及其预期类型。
         self,
-        # 声明参数运行状态及其预期类型。
         state: dict[str, Any],
-        # 声明参数执行状态及其预期类型。
-        status: str,
-        # 声明参数`event_type`及其预期类型。
         event_type: str,
-        # 声明参数事件载荷及其预期类型。
         payload: dict[str, Any] | None = None,
-    # 空值 `None`。
     ) -> None:
-        # 写入恢复时需要的执行状态。
-        self._store.save_checkpoint(self.run_id, state, status, event_type, payload)
+        # 这里记录中间进度，最终是否完成仍由 Core 判断。
+        self._store.save_checkpoint(self.run_id, state, "running", event_type, payload)
 
-    # 定义函数 `execute_tool`。
+    # 工作流提出要做的操作，但不直接调用写文件函数。
     def execute_tool(
-        # 声明参数`self`及其预期类型。
         self,
-        # 声明参数工具执行标识及其预期类型。
         invocation_id: str,
-        # 声明参数名称及其预期类型。
         name: str,
-        # 声明参数工具参数及其预期类型。
         args: dict[str, Any],
-    # 从`dict`取构造有序元组。
     ) -> dict[str, Any]:
-        # 向调用方返回执行指定的数据库语句或工具逻辑。
-        return self.tools.execute(self.run_id, invocation_id, name, args)
+        # 把任务编号和调用编号一起交给工具层，方便查权限和历史结果。
+        return self.tools.execute({
+            "invocation_id": invocation_id,
+            "run_id": self.run_id,
+            "name": name,
+            "args": args,
+        })
 
 
-# 声明 `AgnesWorkflowLoop`，把相关状态和操作放在一起。
+# 一份报告依次经过取证、起草、申请发布和结束检查。
 class AgnesWorkflowLoop:
-    # 文档字符串，说明当前类或函数的职责。
-    """A deterministic business workflow: collect evidence -> draft -> approved publish."""
+    """A deterministic business workflow: collect -> draft -> approved publish.
 
-    # 定义异步函数 `step`。
+    The Loop only chooses the next edge; it reports an outcome string and never
+    writes the final run status. ``turn-ended`` means "I have nothing left to
+    do", and Core's stop-gate decides whether the run is actually complete.
+    """
+
+    # 每次只推进一个阶段，把是否继续或等待交给 Core 决定。
     async def step(self, ctx: LoopContext, state: dict[str, Any]) -> str:
-        # 将从运行状态取索引保存到 `index`。
+        # 从检查点找出下一步要做什么。
         index = state["index"]
-        # 将从运行状态取数据保存到 `data`。
+        # 后续直接修改同一份任务数据，保存进度时一起写回。
         data = state["data"]
 
-        # 阶段 0 收集证据，成功后才把运行进度推进到模型起草。
+        # 全新任务先准备证据。
         if index == 0:
-            # 把事件交给已注册的监听器。
+            # 留下取证开始的事件，方便判断卡在读取还是起草。
             ctx.emit("stage_started", {"stage": "collect_evidence"})
-            # 将调用 `execute_tool`保存到 `result`。
+            # 用固定的取证编号请求本地样例，恢复时可以找到对应结果。
             result = ctx.execute_tool(
-                # 传入工具执行标识：将变量插入模板生成文本。
-                invocation_id=f'{ctx.run_id}:lookup:v1',
-                # 传入名称：文本 `lookup_business_context`。
+                invocation_id=f"{ctx.run_id}:lookup:v1",
                 name="lookup_business_context",
-                # 传入工具参数：按下列键值组装字典。
                 args={"query": state["query"]},
-            # 结束当前参数列表或数据容器，回到外层表达式。
             )
-            # 只有满足 `result['status'] != 'completed'` 才进入此分支。
+            # 没有可靠证据就不能继续编写报告。
             if result["status"] != "completed":
-                # 报告当前流程无法继续的原因。
+                # 让外层记录取证失败，避免模型凭空推测。
                 raise RuntimeError(f"读取模拟业务数据失败：{result}")
-            # 将从结果取结果保存到 `data['evidence']`。
+            # 保存实际拿到的销售和库存资料。
             data["evidence"] = result["result"]
-            # 将`1`保存到 `state['index']`。
+            # 下次进入时从起草开始，不再取一次数据。
             state["index"] = 1
-            # 保存当前运行状态与阶段事件。
-            ctx.checkpoint(state, "running", "stage_completed", {
-                # 在当前字典中设置业务阶段：文本 `collect_evidence`。
-                "stage": "collect_evidence",
-            # 结束当前参数列表或数据容器，回到外层表达式。
-            })
-            # 向调用方返回文本 `running`。
+            # 在请求模型前保存证据，起草失败后还能继续使用。
+            ctx.checkpoint(state, "stage_completed", {"stage": "collect_evidence"})
+            # 告诉 Core 可以马上走下一步。
             return "running"
 
-        # 阶段 1 将证据交给模型生成可供人工审核的草稿。
+        # 证据已有，此时才需要模型生成报告。
         if index == 1:
-            # 把事件交给已注册的监听器。
+            # 在轨迹里区分开始调用模型和已经拿到回答。
             ctx.emit("stage_started", {"stage": "draft_analysis"})
-            # 将把 Python 数据编码为 JSON 文本保存到 `evidence`。
+            # 把数字和说明转成保留中文的文字，方便放入消息。
             evidence = json.dumps(data["evidence"], ensure_ascii=False)
-            # 将等待异步结果：等待模型或异步工具完成调用保存到 `response`。
-            response = await ctx.model.ainvoke([
-                # 传入正文：本行定义的文本。
+            # 系统要求限制分析范围，用户消息带上问题和实际数据。
+            draft = await ctx.model.stream([
                 SystemMessage(content=(
-                    # 本行定义的文本。
                     "你是企业业务分析师。只依据给定的模拟证据分析，不要编造数据。"
-                    # 延续上面的表达式，将本行参数或数据一起交给当前操作。
                     "区分已知事实、可能原因和待验证假设。用简洁中文输出：结论、证据、原因判断、"
-                    # 延续上面的表达式，将本行参数或数据一起交给当前操作。
                     "建议动作、风险与待验证事项。不要执行任何真实业务操作。"
-                # 结束当前参数列表或数据容器，回到外层表达式。
                 )),
-                # 传入正文：将变量插入模板生成文本。
                 HumanMessage(content=(
-                    # 将变量插入模板生成文本。
                     f"用户问题：{state['query']}\n"
-                    # `{evidence}`。
                     f"模拟证据：{evidence}\n"
-                    # 延续上面的表达式，将本行参数或数据一起交给当前操作。
                     "请生成一份可供人工审核的分析报告。"
-                # 结束当前参数列表或数据容器，回到外层表达式。
                 )),
-            # 结束当前参数列表或数据容器，回到外层表达式。
             ])
-            # 将响应的正文保存到 `content`。
-            content = response.content
-            # 只有满足 `isinstance(content, list)` 才进入此分支。
-            if isinstance(content, list):
-                # 将用指定分隔符连接文本保存到 `draft`。
-                draft = "\n".join(
-                    # 转换为字符串。
-                    str(item.get("text", ""))
-                    # 为前面的推导表达式逐项提供输入。
-                    for item in content
-                    # 仅保留符合此条件的元素。
-                    if isinstance(item, dict) and item.get("type") == "text"
-                # 结束当前参数列表或数据容器，回到外层表达式。
-                )
-            # 前面的条件不成立时执行此分支。
-            else:
-                # 将转换为字符串保存到 `draft`。
-                draft = str(content)
-            # 只有满足 `not draft.strip()` 才进入此分支。
+            # 只有空格或换行也算没有生成报告。
             if not draft.strip():
-                # 报告当前流程无法继续的原因。
+                # 让错误停在起草阶段，避免提交空白报告。
                 raise RuntimeError("模型没有生成报告内容")
-            # 将从报告草稿取`:20000`保存到 `data['draft']`。
+            # 只保留前 20000 个字符，与写入工具接受的长度一致。
             data["draft"] = draft[:20000]
-            # 将`2`保存到 `state['index']`。
+            # 后续进入发布阶段，恢复时无需再次让模型起草。
             state["index"] = 2
-            # 保存当前运行状态与阶段事件。
-            ctx.checkpoint(state, "running", "stage_completed", {
-                # 在当前字典中设置业务阶段：文本 `draft_analysis`。
+            # 保存本次草稿和长度，供审批时查看。
+            ctx.checkpoint(state, "stage_completed", {
                 "stage": "draft_analysis",
-                # 在当前字典中设置草稿字符数：计算元素或字符数量。
                 "draft_characters": len(data["draft"]),
-            # 结束当前参数列表或数据容器，回到外层表达式。
             })
-            # 向调用方返回文本 `running`。
+            # 让 Core 继续准备发布请求。
             return "running"
 
-        # 阶段 2 准备或恢复发布调用，审批结果决定是否继续。
+        # 生成草稿后和用户同意后都会进入这一步。
         if index == 2:
-            # 将从运行状态读取待处理项工具工具调用保存到 `pending`。
+            # 先检查上次暂停前是否已经保存过发布参数。
             pending = state.get("pending_tool_call")
-            # 首次进入发布阶段时生成待执行调用，恢复时沿用已保存的原调用。
+            # 只有首次来到这一步才组装调用。
             if pending is None:
-                # 将按下列键值组装字典保存到 `pending`。
+                # 让发布编号与任务绑定，正文用刚生成的那份草稿。
                 pending = {
-                    # 在当前字典中设置工具执行标识：将变量插入模板生成文本。
                     "invocation_id": f"{ctx.run_id}:publish:v1",
-                    # 在当前字典中设置名称：文本 `publish_report`。
                     "name": "publish_report",
-                    # 在当前字典中设置工具参数：按下列键值组装字典。
+                    # 审批后要继续用这一份正文，不能重新要求模型生成另一份。
                     "args": {"content": data["draft"]},
-                # 结束当前参数列表或数据容器，回到外层表达式。
                 }
-                # 将待处理项保存到 `state['pending_tool_call']`。
+                # 把编号和参数保留在进度里，等待审批期间不能丢失。
                 state["pending_tool_call"] = pending
-                # Persist the exact invocation before asking for approval or dispatching it.
-                # 保存当前运行状态与阶段事件。
-                ctx.checkpoint(state, "running", "tool_call_prepared", {
-                    # 在当前字典中设置工具执行标识：从待处理项取工具执行标识。
+                # 先保存将要执行的内容，再交给工具检查权限。
+                ctx.checkpoint(state, "tool_call_prepared", {
                     "invocation_id": pending["invocation_id"],
-                    # 在当前字典中设置工具：从待处理项取名称。
                     "tool": pending["name"],
-                # 结束当前参数列表或数据容器，回到外层表达式。
                 })
 
-            # 将调用 `execute_tool`保存到 `result`。
+            # 第一次调用可能要求审批，恢复时使用同一编号和参数再次检查。
             result = ctx.execute_tool(
-                # 传入工具执行标识：从待处理项取工具执行标识。
-                invocation_id=pending["invocation_id"],
-                # 传入名称：从待处理项取名称。
-                name=pending["name"],
-                # 传入工具参数：从待处理项取工具参数。
-                args=pending["args"],
-            # 结束当前参数列表或数据容器，回到外层表达式。
+                pending["invocation_id"], pending["name"], pending["args"]
             )
-            # 工具尚未获批，将流程停在当前阶段以便稍后恢复。
+            # 没有得到足够的许可就停在这里。
             if result["status"] == "approval_required":
-                # 将文本 `waiting_approval`保存到 `state['status']`。
-                state["status"] = "waiting_approval"
-                # 保存当前运行状态与阶段事件。
-                ctx.checkpoint(state, "waiting_approval", "run_parked", {
-                    # 在当前字典中设置工具执行标识：从待处理项取工具执行标识。
-                    "invocation_id": pending["invocation_id"],
-                    # 在当前字典中设置工具：从待处理项取名称。
-                    "tool": pending["name"],
-                    # 在当前字典中设置原因：文本 `human_approval_required`。
-                    "reason": "human_approval_required",
-                # 结束当前参数列表或数据容器，回到外层表达式。
-                })
-                # 向调用方返回文本 `parked`。
+                # 标记本次在等人的决定，和结果未知分开。
+                state["park_reason"] = "approval"
+                # 把暂停请求交给 Core，由它保存正式等待状态。
                 return "parked"
-            # 只有满足 `result['status'] == 'rejected'` 才进入此分支。
-            if result["status"] == "rejected":
-                # 将文本 `cancelled`保存到 `state['status']`。
-                state["status"] = "cancelled"
-                # 清除不再等待执行的工具调用，避免后续阶段重新处理。
+            # 人工拒绝或工具规则不允许时都不能发布。
+            if result["status"] in {"rejected", "denied"}:
+                # 清除待办，避免下次又要求批准同一操作。
                 state["pending_tool_call"] = None
-                # 保存当前运行状态与阶段事件。
-                ctx.checkpoint(state, "cancelled", "run_cancelled", {
-                    # 在当前字典中设置原因：文本 `tool_approval_rejected`。
-                    "reason": "tool_approval_rejected",
-                # 结束当前参数列表或数据容器，回到外层表达式。
-                })
-                # 向调用方返回文本 `cancelled`。
+                # 有具体原因就保留，否则按工具拒绝处理。
+                state["cancel_reason"] = result.get("reason") or "tool_rejected"
+                # 请 Core 记录取消，本次不会走成功验收。
                 return "cancelled"
-            # 只有满足 `result['status'] != 'completed'` 才进入此分支。
+            # 工具可能已写出报告但没有确定结果，不能直接重做。
+            if result["status"] in {"reconciliation_required", "unknown"}:
+                # 指出需要查清已经发生的事实。
+                state["park_reason"] = "reconciliation"
+                # 保留原调用编号，方便稍后人工核对。
+                return "parked"
+            # 前面几种已知情况之外，只有确认完成才能继续。
             if result["status"] != "completed":
-                # 报告当前流程无法继续的原因。
+                # 意外的工具状态交给 Core 记录为失败。
                 raise RuntimeError(f"报告发布未执行：{result}")
 
-            # 将从结果取结果保存到 `data['published']`。
+            # 保存报告路径等结果，后面的验收会检查这里。
             data["published"] = result["result"]
-            # 清除不再等待执行的工具调用，避免后续阶段重新处理。
+            # 这次调用已有结果，不再需要人工答复。
             state["pending_tool_call"] = None
-            # 将`3`保存到 `state['index']`。
+            # 移动到最后的结束检查阶段。
             state["index"] = 3
-            # 保存当前运行状态与阶段事件。
-            ctx.checkpoint(state, "running", "stage_completed", {
-                # 在当前字典中设置业务阶段：文本 `publish_report`。
+            # 把发布结果保存到检查点，防止恢复时又写一次。
+            ctx.checkpoint(state, "stage_completed", {
                 "stage": "publish_report",
-                # 在当前字典中设置路径：从从结果取结果取路径。
-                "path": result["result"]["path"],
-            # 结束当前参数列表或数据容器，回到外层表达式。
+                "path": result["result"].get("path"),
             })
-            # 向调用方返回文本 `running`。
+            # 还有收尾步骤，暂时不能宣布完成。
             return "running"
 
-        # 阶段 3 保存最终完成状态和报告产物。
+        # 正常发布或人工确认已写入之后都到这里。
         if index == 3:
-            # 将文本 `completed`保存到 `state['status']`。
-            state["status"] = "completed"
-            # 保存当前运行状态与阶段事件。
-            ctx.checkpoint(state, "completed", "run_completed", {
-                # 在当前字典中设置报告：从数据读取`published`。
-                "report": data.get("published"),
-            # 结束当前参数列表或数据容器，回到外层表达式。
-            })
-            # 向调用方返回文本 `completed`。
-            return "completed"
+            # 发出准备结束的通知并附上发布信息。
+            ctx.emit("turn_ending", {"report": data.get("published")})
+            # 业务步骤已经走完，是否真正合格由 Core 验收。
+            return "turn-ended"
 
-        # 报告当前流程无法继续的原因。
+        # 无法识别的步骤编号应明确报错，不能猜下一步。
         raise RuntimeError(f"未知 Workflow 阶段：{index}")
 
 
-# 将从`Callable`取构造有序元组保存到 `LoopFactory`。
+# 约定只需要调用这个函数就能得到一份新的工作流实例。
 LoopFactory = Callable[[], AgnesWorkflowLoop]
 
 
-# 声明 `LoopRegistry`，把相关状态和操作放在一起。
+# 按名字和版本保存不同工作流的创建方法。
 class LoopRegistry:
-    # 文档字符串，说明当前类或函数的职责。
-    """Provider registry: Host selects a Loop by its pinned id and version."""
+    """Provider registry: Host selects a Loop by pinned id/version/codec and
+    records its checkpoint mode."""
 
-    # 定义函数 `__init__`，接收依赖并初始化实例字段。
+    # 先建空目录，后续由插件登记业务流程。
     def __init__(self):
-        # 声明`self._factories`的类型，初始值由按下列键值组装字典给出。
-        self._factories: dict[tuple[str, str], LoopFactory] = {}
+        # 每个版本同时记录创建方法与保存进度的方式。
+        self._entries: dict[tuple[str, str], tuple[LoopFactory, str]] = {}
 
-    # 定义函数 `register`，将定义登记到注册表。
-    def register(self, loop_id: str, version: str, factory: LoopFactory) -> None:
-        # 将构造有序元组保存到 `key`。
+    # 让宿主知道如何启动某个指定版本的流程。
+    def register(
+        self,
+        loop_id: str,
+        version: str,
+        factory: LoopFactory,
+        checkpoint_mode: str = "ledger",
+    ) -> None:
+        # 这里只接受账本或驱动两种模式标签。
+        if checkpoint_mode not in {"ledger", "driver"}:
+            # 启动时就提示未知配置，避免以后读错。
+            raise ValueError(f"非法 checkpointMode：{checkpoint_mode}")
+        # 同名的两个版本可以共存，恢复时按这一对值选择。
         key = (loop_id, version)
-        # 只有满足 `key in self._factories` 才进入此分支。
-        if key in self._factories:
-            # 报告参数、保存的状态或配置不符合预期。
+        # 同名同版本不能装入两个不同实现。
+        if key in self._entries:
+            # 明确指出发生冲突的流程和版本。
             raise ValueError(f"Loop 重复注册：{loop_id}@{version}")
-        # 将`factory`保存到 `self._factories[key]`。
-        self._factories[key] = factory
+        # 此处仅登记创建方法和模式，暂不启动工作流。
+        self._entries[key] = (factory, checkpoint_mode)
 
-    # 定义函数 `create`。
+    # 恢复时根据检查点里的名字和版本重建执行对象。
     def create(self, loop_id: str, version: str) -> AgnesWorkflowLoop:
-        # 将按键读取字典值，缺少该键时使用默认值保存到 `factory`。
-        factory = self._factories.get((loop_id, version))
-        # 只有满足 `factory is None` 才进入此分支。
-        if factory is None:
-            # 报告参数、保存的状态或配置不符合预期。
+        # 精确查找原版本，不能随意换成新版。
+        entry = self._entries.get((loop_id, version))
+        # 当前宿主可能没有安装旧任务需要的版本。
+        if entry is None:
+            # 提示缺少哪个工作流，避免沿错误步骤恢复。
             raise ValueError(f"没有注册 Loop：{loop_id}@{version}")
-        # 向调用方返回调用 `factory`。
-        return factory()
+        # 元组第一项是函数，末尾的小括号现在才调用它。
+        return entry[0]()
+
+    # 查询某个版本登记过的进度保存方式。
+    def checkpoint_mode(self, loop_id: str, version: str) -> str:
+        # 沿用与创建工作流相同的索引。
+        entry = self._entries.get((loop_id, version))
+        # 没有登记就无法说明该版本采用什么模式。
+        if entry is None:
+            # 返回缺少的具体版本信息。
+            raise ValueError(f"没有注册 Loop：{loop_id}@{version}")
+        # 第二项保存模式名称，当前演示只记录这项配置。
+        return entry[1]
 
 
-# 声明 `AgnesDemoPlugin`，把相关状态和操作放在一起。
+# 把销售报告业务集中在插件里，Core 无需知道具体工具名称。
 class AgnesDemoPlugin:
-    # 文档字符串，说明当前类或函数的职责。
     """A tiny plugin that contributes one Loop and two tools to the Host."""
 
-    # 定义函数 `install`。
-    def install(self, host: AgnesHost) -> None:
-        # 调用 `register_demo_tools`。
+    # 宿主创建时调用一次，装好这个示例需要的能力。
+    def install(self, host: "AgnesHost") -> None:
+        # 登记取证和保存报告两个工具。
         register_demo_tools(host.tool_registry)
-        # 将定义登记到注册表。
-        host.loop_registry.register(LOOP_ID, LOOP_VERSION, AgnesWorkflowLoop)
-
-
-# 声明 `AgnesCore`，把相关状态和操作放在一起。
-class AgnesCore:
-    # 文档字符串，说明当前类或函数的职责。
-    """Core coordinator: checkpointing, event facts, tool runtime and resume authority."""
-
-    # 定义函数 `__init__`，接收依赖并初始化实例字段。
-    def __init__(
-        # 声明参数`self`及其预期类型。
-        self,
-        # 声明参数存储及其预期类型。
-        store: RunStore,
-        # 声明参数`loops`及其预期类型。
-        loops: LoopRegistry,
-        # 声明参数工具列表及其预期类型。
-        tools: ToolRuntime,
-        # 声明参数`model_factory`及其预期类型。
-        model_factory: Callable[[], Any] = get_deepseek_model,
-    # 结束当前参数列表或数据容器，回到外层表达式。
-    ):
-        # 将存储保存到 `self.store`。
-        self.store = store
-        # 将`loops`保存到 `self.loops`。
-        self.loops = loops
-        # 将工具列表保存到 `self.tools`。
-        self.tools = tools
-        # 将`model_factory`保存到 `self.model_factory`。
-        self.model_factory = model_factory
-
-    # 定义函数 `get_run`。
-    def get_run(self, run_id: str) -> dict[str, Any]:
-        # 将调用 `get_run`保存到 `record`。
-        record = self.store.get_run(run_id)
-        # 只有满足 `record is None` 才进入此分支。
-        if record is None:
-            # 调用 `KeyError`。
-            raise KeyError(f"Run 不存在：{run_id}")
-        # 向调用方返回按下列键值组装字典。
-        return {**record, "events": self.store.get_events(run_id)}
-
-    # 定义异步函数 `start`。
-    async def start(self, query: str) -> dict[str, Any]:
-        # 将调用 `model_factory`保存到 `model`。
-        model = self.model_factory()
-        # 将生成随机标识的`hex`保存到 `run_id`。
-        run_id = uuid.uuid4().hex
-        # 将按下列键值组装字典保存到 `state`。
-        state = {
-            # 在当前字典中设置循环：按下列键值组装字典。
-            "loop": {"id": LOOP_ID, "version": LOOP_VERSION},
-            # 在当前字典中设置用户问题：用户问题。
-            "query": query,
-            # 在当前字典中设置索引：`0`。
-            "index": 0,
-            # 在当前字典中设置数据：按下列键值组装字典。
-            "data": {},
-            # 在当前字典中设置待处理项工具工具调用：空值 `None`。
-            "pending_tool_call": None,
-            # 在当前字典中设置执行状态：文本 `running`。
-            "status": "running",
-        # 结束当前参数列表或数据容器，回到外层表达式。
-        }
-        # 调用 `create_run`。
-        self.store.create_run(run_id, state)
-        # 向调用方返回等待异步结果：调用 `advance`。
-        return await self.advance(run_id, model=model)
-
-    # 定义异步函数 `advance`。
-    async def advance(self, run_id: str, model: Any | None = None) -> dict[str, Any]:
-        # 将调用 `get_run`保存到 `record`。
-        record = self.store.get_run(run_id)
-        # 只有满足 `record is None` 才进入此分支。
-        if record is None:
-            # 调用 `KeyError`。
-            raise KeyError(f"Run 不存在：{run_id}")
-        # 将从`record`取运行状态保存到 `state`。
-        state = record["state"]
-
-        # 只有满足 `record['status'] in {'completed', 'cancelled'}` 才进入此分支。
-        if record["status"] in {"completed", "cancelled"}:
-            # 向调用方返回调用 `get_run`。
-            return self.get_run(run_id)
-
-        # 只有满足 `record['status'] == 'waiting_approval'` 才进入此分支。
-        if record["status"] == "waiting_approval":
-            # 将从运行状态读取待处理项工具工具调用保存到 `pending`。
-            pending = state.get("pending_tool_call")
-            # 将`self.store.get_decision(pending['invocation_id']) if pending else None`保存到 `verdict`。
-            verdict = self.store.get_decision(pending["invocation_id"]) if pending else None
-            # 只有满足 `verdict is None` 才进入此分支。
-            if verdict is None:
-                # 向调用方返回调用 `get_run`。
-                return self.get_run(run_id)
-            # 只有满足 `verdict == 'rejected'` 才进入此分支。
-            if verdict == "rejected":
-                # 将文本 `cancelled`保存到 `state['status']`。
-                state["status"] = "cancelled"
-                # 清除不再等待执行的工具调用，避免后续阶段重新处理。
-                state["pending_tool_call"] = None
-                # 写入恢复时需要的执行状态。
-                self.store.save_checkpoint(run_id, state, "cancelled", "approval_rejected_recovered")
-                # 向调用方返回调用 `get_run`。
-                return self.get_run(run_id)
-            # 将文本 `running`保存到 `state['status']`。
-            state["status"] = "running"
-            # 写入恢复时需要的执行状态。
-            self.store.save_checkpoint(run_id, state, "running", "approval_recovered")
-
-        # Only the drafting stage needs a model; approval recovery and tool dispatch do not.
-        # 只有满足 `model is None and state['index'] == 1` 才进入此分支。
-        if model is None and state["index"] == 1:
-            # 将调用 `model_factory`保存到 `model`。
-            model = self.model_factory()
-        # 将从运行状态取循环保存到 `loop_info`。
-        loop_info = state["loop"]
-        # 将调用 `create`保存到 `driver`。
-        driver = self.loops.create(loop_info["id"], loop_info["version"])
-        # 将调用 `LoopContext`保存到 `context`。
-        context = LoopContext(
-            # 传入运行标识：运行标识。
-            run_id=run_id,
-            # 传入模型：模型。
-            model=model,
-            # 传入`_store`：`self`的存储。
-            _store=self.store,
-            # 传入工具列表：`self`的工具列表。
-            tools=self.tools,
-        # 结束当前参数列表或数据容器，回到外层表达式。
+        # 登记报告工作流及其版本，恢复时可以按原版本创建。
+        host.loop_registry.register(
+            LOOP_ID, LOOP_VERSION, AgnesWorkflowLoop, checkpoint_mode="driver"
         )
 
-        # 尝试执行下方逻辑，发生异常时转交对应处理分支。
-        try:
-            # 遍历 `range(8)`，当前元素赋给 `_`。
-            for _ in range(8):
-                # 将等待异步结果：调用 `step`保存到 `outcome`。
-                outcome = await driver.step(context, state)
-                # 只有满足 `outcome != 'running'` 才进入此分支。
-                if outcome != "running":
-                    # 退出最内层循环，转到循环后的逻辑。
-                    break
-        # 捕获 `Exception`，按此分支处理。
-        except Exception as exc:
-            # 将文本 `failed`保存到 `state['status']`。
-            state["status"] = "failed"
-            # 将将变量插入模板生成文本保存到 `state['error']`。
-            state["error"] = f"{type(exc).__name__}: {exc}"
-            # 保存当前运行状态与阶段事件。
-            context.checkpoint(state, "failed", "run_failed", {
-                # 在当前字典中设置错误：从运行状态取错误。
-                "error": state["error"],
-                # 在当前字典中设置业务阶段索引：从运行状态取索引。
-                "stage_index": state["index"],
-            # 结束当前参数列表或数据容器，回到外层表达式。
-            })
 
-        # 向调用方返回调用 `get_run`。
-        return self.get_run(run_id)
+# 约定验收通过返回 None，有问题就返回具体原因。
+Verifier = Callable[[dict[str, Any]], str | None]
 
-    # 定义异步函数 `approve`。
-    async def approve(self, run_id: str, approve: bool) -> dict[str, Any]:
-        # 将调用 `get_run`保存到 `record`。
+
+# 工作流说自己结束以后，再看是否有发布记录。
+def default_verifier(state: dict[str, Any]) -> str | None:
+    """Stop-gate: the run is only complete if a report was actually published."""
+    # 查找写入结果或人工确认留下的资料。
+    published = state.get("data", {}).get("published")
+    # 没有报告信息时不能判定成功。
+    if not published:
+        # 返回给 Core 作为结束被阻止的理由。
+        return "报告尚未发布"
+    # 存在发布信息就算通过，此处不重新读取磁盘文件。
+    return None
+
+
+# 负责把业务流程的下一步建议变成可以持久保存的任务状态。
+class AgnesCore:
+    """Core coordinator: owns status, the stop-gate, and the required seams."""
+
+    # 通过参数接入存储、工作流、模型、审批和验收能力。
+    def __init__(
+        self,
+        store: RunStore,
+        loops: LoopRegistry,
+        registry: ToolRegistry,
+        model_factory: Callable[[], Any] = get_deepseek_model,
+        approval: ApprovalSeam | None = None,
+        verifier: Verifier | None = None,
+    ):
+        # 每次推进都从这份记录找回当前进度。
+        self.store = store
+        # 用已有工作流目录恢复原版本。
+        self.loops = loops
+        # 工具目录决定哪些实际操作可执行。
+        self.registry = registry
+        # 保留创建模型的方法，恢复发布阶段时无需再向模型提问。
+        self.model_factory = model_factory
+        # 由安装的审批服务记录用户选择。
+        self.approval = approval
+        # 可以自定义验收，默认只检查是否有发布结果。
+        self.verifier = verifier or default_verifier
+        # 工具执行层要同时核对注册信息与已保存的决定。
+        self.tool_execution = ToolRuntimeExecution(registry, store)
+        # 给工作流提供统一的调用入口，里面仍经过上面的检查。
+        self.tool_runtime = ToolRuntime(self.tool_execution)
+
+    # 接受用户的审批决定前先确认有地方记录它。
+    def _require_approval(self) -> None:
+        # 如果宿主没有安装审批实现。
+        if self.approval is None:
+            # 明确报错，防止在没有审批服务时默认放行。
+            raise SeamMissingError(
+                "缺少审批 seam：不能记录审批结果。请先在 Host 装配 ApprovalSeam。"
+            )
+
+    # 查询最新状态，并把历史和完整性检查一起给调用者。
+    def get_run(self, run_id: str) -> dict[str, Any]:
+        # 读取最后一次包含完整状态的事件。
         record = self.store.get_run(run_id)
-        # 只有满足 `record is None` 才进入此分支。
+        # 从未创建过这个编号时无法展示任务。
         if record is None:
-            # 调用 `KeyError`。
+            # 让 HTTP 层向调用者报告未找到。
             raise KeyError(f"Run 不存在：{run_id}")
-        # 将从`record`取运行状态保存到 `state`。
+        # 返回任务信息之前先检查历史是否能前后对上。
+        try:
+            # 按保存顺序重算每条记录的指纹。
+            self.store.verify_integrity(run_id)
+            # 所有已读取的记录都通过检查。
+            integrity_ok = True
+        # 发现内容或相邻指纹有不一致。
+        except LedgerIntegrityError:
+            # 保留记录供排查，同时在响应中明确指出未通过。
+            integrity_ok = False
+        # 在当前状态之外附上检查结果和完整轨迹。
+        return {
+            **record,
+            "integrity_ok": integrity_ok,
+            "events": self.store.get_events(run_id),
+        }
+
+    # 收到全新问题时建立第一份进度。
+    async def start(self, query: str) -> dict[str, Any]:
+        # 任务编号贯穿取证、起草、审批和最终文件名。
+        run_id = uuid.uuid4().hex
+        # 保存选定流程、输入问题和起始步骤，此时还没有待审批动作。
+        state = {
+            "loop": {"id": LOOP_ID, "version": LOOP_VERSION},
+            "codec": CHECKPOINT_CODEC,
+            "query": query,
+            # 从取证开始。完成一个阶段后先改成下一阶段的编号，再把进度保存起来。
+            "index": 0,
+            "data": {},
+            # 起草前还没有要让人批准的操作，准备发布时才填入调用参数。
+            "pending_tool_call": None,
+        }
+        # 先写下正在运行的起点，后面才有历史可查。
+        self.store.create_run(run_id, {**state, "status": "running"})
+        # 调用宿主提供的方法获得起草用模型。
+        model = self.model_factory()
+        # 把新建的任务交给和恢复操作共用的推进逻辑。
+        return await self.advance(run_id, model=model)
+
+    # 新建、批准和恢复都从最新记录判断能否继续。
+    async def advance(self, run_id: str, model: Any | None = None) -> dict[str, Any]:
+        # 每次都重新读账本，不能只相信上次请求留下的内存值。
+        record = self.store.get_run(run_id)
+        # 缺少进度就不知道该从哪一步开始。
+        if record is None:
+            # 指出无法恢复的任务编号。
+            raise KeyError(f"Run 不存在：{run_id}")
+        # 取出工作流要用的草稿、步骤位置和待办调用。
         state = record["state"]
-        # 将从运行状态读取待处理项工具工具调用保存到 `pending`。
-        pending = state.get("pending_tool_call")
-        # 只有满足 `record['status'] != 'waiting_approval' or not pending` 才进入此分支。
-        if record["status"] != "waiting_approval" or not pending:
-            # 报告参数、保存的状态或配置不符合预期。
-            raise ValueError("这个 Run 当前没有待审批的工具调用")
+        # 先看整个任务是否仍可推进。
+        status = record["status"]
 
-        # 将`'approved' if approve else 'rejected'`保存到 `verdict`。
-        verdict = "approved" if approve else "rejected"
-        # 调用 `set_decision`。
-        self.store.set_decision(run_id, pending["invocation_id"], verdict)
-
-        # 只有满足 `not approve` 才进入此分支。
-        if not approve:
-            # 将文本 `cancelled`保存到 `state['status']`。
-            state["status"] = "cancelled"
-            # 清除不再等待执行的工具调用，避免后续阶段重新处理。
-            state["pending_tool_call"] = None
-            # 写入恢复时需要的执行状态。
-            self.store.save_checkpoint(run_id, state, "cancelled", "approval_rejected")
-            # 向调用方返回调用 `get_run`。
+        # 已完成、验收受阻或已取消的任务都不再向前走。
+        if status in {"completed", "blocked", "cancelled"}:
+            # 只展示最终结果，避免再次执行写操作。
             return self.get_run(run_id)
 
-        # 将文本 `running`保存到 `state['status']`。
-        state["status"] = "running"
-        # 写入恢复时需要的执行状态。
-        self.store.save_checkpoint(run_id, state, "running", "approval_accepted", {
-            # 在当前字典中设置工具执行标识：从待处理项取工具执行标识。
-            "invocation_id": pending["invocation_id"],
-        # 结束当前参数列表或数据容器，回到外层表达式。
-        })
-        # 向调用方返回等待异步结果：调用 `advance`。
-        return await self.advance(run_id)
-
-    # 定义异步函数 `resume`。
-    async def resume(self, run_id: str) -> dict[str, Any]:
-        # 将调用 `get_run`保存到 `record`。
-        record = self.store.get_run(run_id)
-        # 只有满足 `record is None` 才进入此分支。
-        if record is None:
-            # 调用 `KeyError`。
-            raise KeyError(f"Run 不存在：{run_id}")
-        # 只有满足 `record['status'] not in {'failed', 'running', 'waiting_approval'}` 才进入此分支。
-        if record["status"] not in {"failed", "running", "waiting_approval"}:
-            # 报告参数、保存的状态或配置不符合预期。
-            raise ValueError("只有运行中、失败或待审批的 Run 可以恢复")
-        # 将从`record`取运行状态保存到 `state`。
-        state = record["state"]
-        # 只有满足 `record['status'] == 'waiting_approval'` 才进入此分支。
-        if record["status"] == "waiting_approval":
-            # 将从运行状态读取待处理项工具工具调用保存到 `pending`。
+        # 如果上次是因为没有授权而暂停。
+        if status == "waiting_approval":
+            # 找到当时那一项写入请求。
             pending = state.get("pending_tool_call")
-            # 将`self.store.get_decision(pending['invocation_id']) if pending else None`保存到 `verdict`。
-            verdict = self.store.get_decision(pending["invocation_id"]) if pending else None
-            # 只有满足 `verdict is None` 才进入此分支。
-            if verdict is None:
-                # 报告参数、保存的状态或配置不符合预期。
+            # 没有请求或还没收到决定就不能继续发布。
+            if not pending or self.store.get_decision(pending["invocation_id"]) is None:
+                # 原样返回等待状态，不会自动同意。
+                return self.get_run(run_id)
+        # 另一个暂停原因是操作结果还没有查清。
+        elif status == "waiting_reconciliation":
+            # 只要还有明确标成未知的执行记录。
+            if self.store.get_unknown_effects(run_id):
+                # 继续等待人工核实，不盲目重试。
+                return self.get_run(run_id)
+
+        # 从起草阶段恢复且调用者没带模型时才需要补建。
+        if model is None and state["index"] == 1:
+            # 为这次重新起草准备模型。
+            model = self.model_factory()
+        # 取出初次创建时选定的流程和版本。
+        loop_info = state["loop"]
+        # 按原版本创建工作流对象，进度仍沿用旧状态。
+        driver = self.loops.create(loop_info["id"], loop_info["version"])
+        # 组装这次工作流可用的模型、任务编号、记录和工具。
+        context = LoopContext(
+            run_id=run_id,
+            model=ModelPort(model),
+            _store=self.store,
+            tools=self.tool_runtime,
+        )
+
+        # 实际运行步骤出现异常时要保留失败位置。
+        try:
+            # 单次推进最多走 8 步，防止工作流一直要求继续。
+            for _ in range(8):
+                # 等待一个业务阶段完成，读取它建议的后续动作。
+                outcome = await driver.step(context, state)
+                # 刚完成一个中间步骤，还有下一步。
+                if outcome == "running":
+                    # 使用刚更新过的 index 继续执行。
+                    continue
+                # 工作流需要等外部提供决定或证据。
+                if outcome == "parked":
+                    # 查看暂停原因，缺省按等待审批处理。
+                    reason = state.get("park_reason") or "approval"
+                    # 把内部原因换成接口可以区分的两种等待状态。
+                    parked_status = (
+                        "waiting_approval" if reason == "approval"
+                        else "waiting_reconciliation"
+                    )
+                    # 连同当时的待办调用一起保存，下一次请求可据此继续。
+                    self.store.save_checkpoint(
+                        run_id, state, parked_status, "run_parked", {"reason": reason}
+                    )
+                    # 暂停时立即交还控制权，不在请求里一直等待。
+                    break
+                # 出现明确拒绝等取消原因。
+                if outcome == "cancelled":
+                    # 把取消原因和结束位置一并交给账本。
+                    self.store.save_checkpoint(
+                        run_id, state, "cancelled", "run_cancelled",
+                        {"reason": state.get("cancel_reason")},
+                    )
+                    # 取消后不能再走成功验收。
+                    break
+                # 业务流程表示没有更多步骤。
+                if outcome == "turn-ended":
+                    # Core 独立检查发布条件，这里才决定任务能否完成。
+                    verdict = self.verifier(state)
+                    # 没有返回拒绝原因代表验收通过。
+                    if verdict is None:
+                        # 记下最终完成状态及报告资料。
+                        self.store.save_checkpoint(
+                            run_id, state, "completed", "run_completed",
+                            {"report": state.get("data", {}).get("published")},
+                        )
+                    # 业务步骤虽然走完，但验收还有问题。
+                    else:
+                        # 以 blocked 保存具体原因，便于区别于执行异常。
+                        self.store.save_checkpoint(
+                            run_id, state, "blocked", "run_blocked", {"reason": verdict}
+                        )
+                    # 无论验收是否通过都停止推进。
+                    break
+                # 不认识的工作流返回值不能当作正常完成。
+                raise RuntimeError(f"未知 Loop outcome：{outcome}")
+        # 当前步骤抛出异常时，保留已经做过的工作。
+        except Exception as exc:
+            # 保存异常信息及阶段编号，供排错和以后恢复。
+            self.store.save_checkpoint(run_id, state, "failed", "run_failed", {
+                "error": f"{type(exc).__name__}: {exc}",
+                "stage_index": state["index"],
+            })
+
+        # 从账本重新取出最终状态，HTTP 成功仍要看其中的 status。
+        return self.get_run(run_id)
+
+    # 处理用户对当前待办的批准或拒绝。
+    async def approve(self, run_id: str, approve: bool, grant: str = GRANT_ONCE) -> dict[str, Any]:
+        # 先确认用户操作的是哪个任务。
+        record = self.store.get_run(run_id)
+        # 任务必须已经存在。
+        if record is None:
+            # 让接口返回找不到这份报告。
+            raise KeyError(f"Run 不存在：{run_id}")
+        # 从检查点取回原草稿和执行位置。
+        state = record["state"]
+        # 取得当时要执行的确切工具和参数。
+        pending = state.get("pending_tool_call")
+        # 既要处于等待审批状态，也要能找到原始调用。
+        if record["status"] != "waiting_approval" or not pending:
+            # 重复审批或状态不符时拒绝这次操作。
+            raise ValueError("这个 Run 当前没有待审批的工具调用")
+
+        # 确认审批服务能够保存决定，缺失时不放行。
+        self._require_approval()
+        # 如果用户明确表示不同意。
+        if not approve:
+            # 按原调用编号记录拒绝，不能误当成还没决定。
+            self.approval.record(run_id, pending["invocation_id"], GRANT_REJECTED, pending["name"])
+            # 撤下这条发布待办。
+            state["pending_tool_call"] = None
+            # 把任务标为取消，保留拒绝原因和原草稿。
+            self.store.save_checkpoint(
+                run_id, state, "cancelled", "run_cancelled",
+                {"reason": "tool_approval_rejected"},
+            )
+            # 把取消后的记录交还用户，不再调用写入工具。
+            return self.get_run(run_id)
+
+        # 同意时保存选择的授权范围，并关联待执行调用。
+        self.approval.record(run_id, pending["invocation_id"], grant, pending["name"])
+        # 继续原任务，工具执行层会核对这份许可再写文件。
+        return await self.advance(run_id)
+
+    # 执行结果不明时，把人工查到的事实补到原任务上。
+    async def reconcile(self, run_id: str, happened: bool) -> dict[str, Any]:
+        # 先确认这次核实属于哪份报告。
+        record = self.store.get_run(run_id)
+        # 不能为不存在的任务补结果。
+        if record is None:
+            # 把未找到的任务编号交给接口。
+            raise KeyError(f"Run 不存在：{run_id}")
+        # 找回当时保留的业务阶段和资料。
+        state = record["state"]
+        # 找到还没有确定结果的原调用。
+        pending = state.get("pending_tool_call")
+        # 手里必须有待核实的调用才能继续。
+        if not pending:
+            # 已经处理完成或没有待办时提示冲突。
+            raise ValueError("这个 Run 当前没有待核对的工具调用")
+        # 用这次操作的固定编号查执行事实。
+        invocation_id = pending["invocation_id"]
+        # 读取当初发出操作后留下的状态。
+        effect = self.store.get_effect(invocation_id)
+        # 记录必须存在且属于当前任务。
+        if effect is None or effect["run_id"] != run_id:
+            # 防止把别的任务的结果当成本次结论。
+            raise KeyError(f"effect 不存在：{invocation_id}")
+        # 只有明确标为结果未知的调用允许人工补记。
+        if effect["status"] != "unknown":
+            # 不能通过核对接口更改已经确定的事实。
+            raise ValueError("只有状态为 unknown 的 effect 需要人工核对")
+
+        # 人工确认报告已经写出时走这里。
+        if happened:
+            # 先在执行记录中保存已发生的结论。
+            self.store.reconcile_effect(invocation_id, True)
+            # 用人工确认信息代替丢失的工具回执，未必能恢复原来的路径。
+            state["data"]["published"] = {
+                "reconciled": True,
+                "happened": True,
+                "invocation_id": invocation_id,
+            }
+            # 已经确认结果，移除待核对调用。
+            state["pending_tool_call"] = None
+            # 直接进入收尾，避免重复写文件。
+            state["index"] = 3
+            # 保存人工确认后的新进度和调用编号。
+            self.store.save_checkpoint(
+                run_id, state, "running", "effect_reconciled",
+                {"invocation_id": invocation_id, "happened": True},
+            )
+            # 继续执行验收，决定是否可以完成。
+            return await self.advance(run_id)
+
+        # 走到这里表示已经确认操作没有发生。
+        self.store.reconcile_effect(invocation_id, False)
+        # 清除原待办，不再自动尝试发布。
+        state["pending_tool_call"] = None
+        # 记录取消的原因是确认未发生。
+        state["cancel_reason"] = "effect_did_not_happen"
+        # 用取消状态结束这次运行，保留人工判断。
+        self.store.save_checkpoint(
+            run_id, state, "cancelled", "run_cancelled",
+            {"reason": "effect_did_not_happen"},
+        )
+        # 返回更新后的完整进度和轨迹。
+        return self.get_run(run_id)
+
+    # 在不提交新问题也不给新权限的情况下，从原进度继续。
+    async def resume(self, run_id: str) -> dict[str, Any]:
+        # 恢复前重新确认上一次停在什么位置。
+        record = self.store.get_run(run_id)
+        # 如果记录不存在，就没有恢复依据。
+        if record is None:
+            # 让接口告知调用者编号有误。
+            raise KeyError(f"Run 不存在：{run_id}")
+        # 只允许尚可继续的任务进入恢复逻辑。
+        if record["status"] not in {"failed", "running", "waiting_approval", "waiting_reconciliation"}:
+            # 已结束的任务不能用恢复接口重新执行。
+            raise ValueError("只有运行中、失败或待审批/待核对的 Run 可以恢复")
+        # 如果还在等用户批准，要特别检查决定是否已保存。
+        if record["status"] == "waiting_approval":
+            # 取回当时准备发布的操作。
+            pending = record["state"].get("pending_tool_call")
+            # 有待办却没有对应决定，说明仍缺少人工许可。
+            if pending and self.store.get_decision(pending["invocation_id"]) is None:
+                # 提示先去审批接口，恢复本身不能替人同意。
                 raise ValueError("该 Run 正在等待审批，请先提交 approve 或 reject")
-        # 将文本 `running`保存到 `state['status']`。
-        state["status"] = "running"
-        # 调用 `pop`。
-        state.pop("error", None)
-        # 写入恢复时需要的执行状态。
-        self.store.save_checkpoint(run_id, state, "running", "resume_requested")
-        # 向调用方返回等待异步结果：调用 `advance`。
+        # 交回统一推进方法，它还会检查是否有结果未知的操作。
         return await self.advance(run_id)
 
 
-# 声明 `AgnesHost`，把相关状态和操作放在一起。
+# 在应用启动使用时把各部分接起来，让接口只需访问 core。
 class AgnesHost:
-    # 文档字符串，说明当前类或函数的职责。
-    """Composition root: install plugins, then give Core the assembled capabilities."""
+    """Composition root: install plugins and required seams, then build Core."""
 
-    # 定义函数 `__init__`，接收依赖并初始化实例字段。
+    # 默认复用项目的模型工厂，离线实验可以传入模拟模型。
     def __init__(self, model_factory: Callable[[], Any] = get_deepseek_model):
-        # 将调用 `RunStore`保存到 `self.store`。
+        # 准备任务进度、权限决定和执行记录共用的 SQLite 存储。
         self.store = RunStore()
-        # 将调用 `ToolRegistry`保存到 `self.tool_registry`。
+        # 先建空工具目录，等待业务插件提供实现。
         self.tool_registry = ToolRegistry()
-        # 将调用 `LoopRegistry`保存到 `self.loop_registry`。
+        # 再建工作流目录，供恢复时根据原版本选择。
         self.loop_registry = LoopRegistry()
-        # 调用 `install`。
+        # 登记实际可执行的取证、报告工具和工作流。
         AgnesDemoPlugin().install(self)
-        # 将调用 `ToolRuntime`保存到 `self.tool_runtime`。
-        self.tool_runtime = ToolRuntime(self.tool_registry, self.store)
-        # 将调用 `AgnesCore`保存到 `self.core`。
+        # 审批和执行使用相同的工具目录和数据库，双方才能查到同一份决定。
+        self.approval = ApprovalSeam(self.store, self.tool_registry)
+        # 把准备好的对象交给 Core，后续启动、审批、恢复和核对都从这里进入。
         self.core = AgnesCore(
-            # 传入存储：`self`的存储。
             store=self.store,
-            # 传入`loops`：`self`的循环注册表。
             loops=self.loop_registry,
-            # 传入工具列表：`self`的`tool_runtime`。
-            tools=self.tool_runtime,
-            # 传入`model_factory`：`model_factory`。
+            registry=self.tool_registry,
             model_factory=model_factory,
-        # 结束当前参数列表或数据容器，回到外层表达式。
+            approval=self.approval,
         )

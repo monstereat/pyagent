@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
+import json
 import logging
 import re
 from typing import Any
@@ -28,7 +29,8 @@ def _get_fields(value: object) -> Mapping[Any, Any]:
         return value
 
     model_dump = getattr(value, "model_dump", None)
-    if callable(model_dump):
+    # 传入模型类本身时 model_dump 是未绑定函数，直接调用会缺 self，这里跳过。
+    if callable(model_dump) and not isinstance(value, type):
         fields = model_dump()
         if isinstance(fields, Mapping):
             return fields
@@ -76,7 +78,8 @@ def _safe_value(key: str, value: Any) -> Any:
         return _safe_value(key, asdict(value))
 
     model_dump = getattr(value, "model_dump", None)
-    if callable(model_dump):
+    # 与 _get_fields 相同：模型类本身没有绑定的 model_dump，跳过避免缺 self 报错。
+    if callable(model_dump) and not isinstance(value, type):
         fields = model_dump()
         if isinstance(fields, Mapping):
             return _safe_value(key, fields)
@@ -104,7 +107,11 @@ def log(value: object, *, stop: bool = False) -> None:
         safe_value = _safe_value(template, field_value)
 
         if not placeholders:
-            logger.warning("%s=%r", template, safe_value)
+            # 字典/列表序列化成缩进 JSON 输出，比单行 repr 易读。
+            if isinstance(safe_value, (dict, list)):
+                logger.warning("%s=%s", template, json.dumps(safe_value, ensure_ascii=False, indent=2))
+            else:
+                logger.warning("%s=%r", template, safe_value)
             continue
 
         if _is_sensitive(template):

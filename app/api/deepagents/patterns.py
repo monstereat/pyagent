@@ -1,136 +1,119 @@
-# 演示共享 Store，以及编译子 Agent 将字段回写到父图。
+# Store 让不同对话能读到同一份资料，自定义状态让父任务能拿到子任务的字段。
 """Store-backed files and custom state returned by a compiled subagent."""
 
-# 从 `functools` 导入 `lru_cache`。
+# 缓存创建好的对象，后续请求可以复用同一个实例。
 from functools import lru_cache
-# 从 `uuid` 导入 `uuid4`。
+# 为每次新建的记录分配独立编号，方便后面按编号找回。
 from uuid import uuid4
 
-# 从 `deepagents` 导入 `create_deep_agent`。
-from deepagents import create_deep_agent
-# 从 `deepagents.backends` 导入 `StoreBackend`。
-from deepagents.backends import StoreBackend
-# 从 `deepagents.graph` 导入 `DeepAgentState`。
-from deepagents.graph import DeepAgentState
-# 从 `fastapi` 导入 `APIRouter`。
+# 沿用父任务的基础状态和工具装配逻辑。
+from .harness import DeepAgentState, build_learning_agent
+# 让多个会话通过相同的存储分区访问文件。
+from .backends import StoreBackend
+# 把本组实验挂到 FastAPI 上，接口名称会出现在 Swagger 里。
 from fastapi import APIRouter
-# 从 `langchain_core.messages` 导入 `AIMessage`。
+# 让研究步骤的结论也能作为助手回答被父任务提取。
 from langchain_core.messages import AIMessage
-# 从 `langgraph.graph` 导入 `END`、`START`、`StateGraph`。
+# 用起点、研究步骤和终点搭一条最小工作流。
 from langgraph.graph import END, START, StateGraph
-# 从 `langgraph.store.memory` 导入 `InMemoryStore`。
+# 共享资料保存在进程内存中，服务重启会丢失。
 from langgraph.store.memory import InMemoryStore
-# 从 `pydantic` 导入 `BaseModel`、`Field`。
+# 用字段声明请求格式，让 FastAPI 在进入函数前检查参数。
 from pydantic import BaseModel, Field
 
-# 从 `app.api.langchain.deepseek` 导入 `get_deepseek_model`。
+# 复用项目配置创建对话模型，具体提问发生在后面的模型调用中。
 from app.api.langchain.deepseek import get_deepseek_model
 
-# 将调用 `APIRouter`保存到 `router`。
+# 把下面的接口放进同一个 Swagger 分组，方便按实验查找。
 router = APIRouter(tags=["DeepAgents 学习 Demo"])
-# 将调用 `InMemoryStore`保存到 `STORE`。
+# 多个请求访问同一个对象，所以换会话还能查到文件。
 STORE = InMemoryStore()
 
 
-# 创建共享虚拟文件后端。固定命名空间使不同 thread_id 访问同一批文件。
+# 为演示文件选择公共存放位置。
 def _store_backend() -> StoreBackend:
-    # 使用常量命名空间共享虚拟文件，避免把文件绑定到某一个会话线程。
-    return StoreBackend(namespace=lambda _runtime: ("deepagents-demo", "shared-files"), store=STORE)
+    # 分区名固定，不包含线程编号，两个会话才能读取同一路径。
+    return StoreBackend(namespace=("deepagents-demo", "shared-files"))
 
 
-# 缓存装配后的对象，后续请求可以复用此实例。
+# 缓存装配好的 Agent，避免每次请求重建。
 @lru_cache(maxsize=1)
-# 定义函数 `_store_agent`。
+# 让文件工具能通过运行环境找到上面的共享存储。
 def _store_agent():
-    # StoreBackend shares files across thread IDs. A checkpointer instead saves
-    # one thread's graph execution state for interruption and resumption.
-    # 向调用方返回把模型、工具与中间件装配为可执行的图。
-    return create_deep_agent(
-        # 传入模型：取得项目配置的 DeepSeek 模型对象。
+    # 同时指定保存规则和实际存储对象。检查点记执行进度，这里只共享文件。
+    return build_learning_agent(
+        # backend 负责把文件名换成存储键，store 才是真正保管内容的对象。
         model=get_deepseek_model(), backend=_store_backend(), store=STORE,
-        # 传入系统提示词：本行定义的文本。
         system_prompt="你是学习助手。用户要求记住内容时写入 /memory/notes.md；需要时读回。",
-    # 结束当前参数列表或数据容器，回到外层表达式。
     )
 
 
-# 声明 `StoreRequest`，为 FastAPI 校验数据并生成文档结构。
+# 允许用不同会话测试读写同一份资料。
 class StoreRequest(BaseModel):
-    # 声明用户问题的类型，初始值由给请求或响应字段附加默认值、说明或校验给出。
+    # 可先要求写文件，再换一个会话要求读回。
     query: str = Field(min_length=1, max_length=1000)
-    # 声明会话线程标识的类型，初始值由空值 `None`给出。
+    # 用来区分两次提问，不参与共享文件的地址计算。
     thread_id: str | None = None
 
 
-# 将下方处理函数登记到 FastAPI 路由。
+# 在 Swagger 里用 POST /store/run 进入下面的实验。
 @router.post("/store/run", summary="StoreBackend 跨会话文件")
-# 定义函数 `run_store`。
+# 每次都带着自己的线程编号访问同一个文件分区。
 def run_store(req: StoreRequest):
-    # 将`req.thread_id or str(uuid4())`保存到 `thread_id`。
+    # 没传编号时创建新的，方便验证跨会话读取。
     thread_id = req.thread_id or str(uuid4())
-    # 将同步运行已装配的图或工具保存到 `result`。
+    # 将线程号作为运行配置，文件工具仍按共享分区查找。
     result = _store_agent().invoke(
-        # 在当前字典中设置消息列表：构造列表。
         {"messages": [{"role": "user", "content": req.query}]},
-        # 传入`config`：按下列键值组装字典。
         config={"configurable": {"thread_id": thread_id}},
-    # 结束当前参数列表或数据容器，回到外层表达式。
     )
-    # 向调用方返回按下列键值组装字典。
+    # 保留线程号供两次调用对照。
     return {"thread_id": thread_id, "reply": str(result["messages"][-1].content)}
 
 
-# 声明 `LearningState`，扩展父图和子图共用的 Agent 状态字段。
+# 在已有消息和文件之外增加一个专门存放研究结论的字段。
 class LearningState(DeepAgentState):
-    # 声明研究笔记的类型。
+    # 父任务可直接取这个字段，无需从回复文字里猜结论。
     research_note: str
 
 
-# 定义函数 `_research`，让子图产出消息和可回写的研究字段。
+# 用固定结果演示回写路径，便于排除模型回答的随机性。
 def _research(state: LearningState) -> dict:
-    # 将文本 `子 Agent 已完成独立研究，并将结论写回 research_note。`保存到 `note`。
+    # 这段示例结论由本地代码生成。
     note = "子 Agent 已完成独立研究，并将结论写回 research_note。"
-    # 向调用方返回按下列键值组装字典。
+    # 一份给模型阅读，一份供父任务按字段名读取。
     return {"messages": [AIMessage(content=note)], "research_note": note}
 
 
-# 先编译研究子图，再把它装进使用同一套自定义字段的父 Agent。
+# 搭一个能把任务交给研究步骤的主 Agent。
 def build_state_agent():
-    # 将调用 `StateGraph`保存到 `child`。
+    # 父子双方都认识 research_note，回写时才能保留它。
     child = StateGraph(LearningState)
-    # 向图中加入执行节点。
+    # 为研究函数起一个图内使用的步骤名。
     child.add_node("research", _research)
-    # 指定图中两个节点之间的执行顺序。
+    # 子任务启动后先去做研究。
     child.add_edge(START, "research")
-    # 指定图中两个节点之间的执行顺序。
+    # 研究一次就结束，把结果交还调用者。
     child.add_edge("research", END)
-    # 向调用方返回把模型、工具与中间件装配为可执行的图。
-    return create_deep_agent(
-        # 传入模型：取得项目配置的 DeepSeek 模型对象。
+    # 把编译好的工作流注册成主模型可以委派的对象。
+    return build_learning_agent(
         model=get_deepseek_model(), state_schema=LearningState,
-        # 传入子 Agent 配置：构造列表。
         subagents=[{
-            # 在当前字典中设置名称：文本 `state-researcher`。
             "name": "state-researcher",
-            # 在当前字典中设置供文档或模型阅读的说明：文本 `研究任务并把结论写入父 Agent 的 research_note 状态字段。`。
             "description": "研究任务并把结论写入父 Agent 的 research_note 状态字段。",
-            # 在当前字典中设置`runnable`：编译图或预先准备正则表达式。
+            # 把步骤和连线编译为主任务可以直接运行的子图，研究步骤本身无需另问模型。
             "runnable": child.compile(),
-        # 结束当前参数列表或数据容器，回到外层表达式。
         }],
-        # 传入系统提示词：本行定义的文本。
         system_prompt="收到任务后调用 task 委派 state-researcher，然后总结结果。",
-    # 结束当前参数列表或数据容器，回到外层表达式。
     )
 
 
-# 将下方处理函数登记到 FastAPI 路由。
+# 在 Swagger 里用 POST /state/run 进入下面的实验。
 @router.post("/state/run", summary="编译子 Agent 回写自定义图状态")
-# 定义函数 `run_state`。
+# 验证子任务有没有真的更新父任务的数据。
 def run_state():
-    # 将同步运行已装配的图或工具保存到 `result`。
+    # 让主模型决定调用研究子任务。
     result = build_state_agent().invoke({"messages": [{"role": "user", "content": "委派研究任务。"}]})
-    # 向调用方返回按下列键值组装字典。
+    # 对照回复和 research_note，区分口头回答和实际回写。
     return {"reply": str(result["messages"][-1].content),
-            # 在当前字典中设置研究笔记：从结果读取研究笔记。
             "research_note": result.get("research_note")}

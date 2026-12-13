@@ -1,91 +1,83 @@
-# 扫描技能文件并把元数据放进系统提示词，供模型按需加载。
+# 模型先看到技能名称和用途，确定相关时再通过 read 读取具体步骤。
 """Project resources: discover skill metadata, load full instructions on demand."""
-# 推迟求值类型注解，使注解可引用后面才定义的类型。
+# 把类型标注留到稍后解析，这样可以先引用后面才定义的类。
 from __future__ import annotations
 
-# 导入 `re`，供本模块调用。
+# 用正则找出 Markdown 开头由分隔线包住的说明区。
 import re
-# 从 `pathlib` 导入 `Path`。
+# 用路径对象定位本机的项目文件，拼目录时自动处理分隔符。
 from pathlib import Path
 
-# 将`Path(__file__).parent / 'assets' / 'skills'`保存到 `SKILLS_ROOT`。
+# 以源码位置为起点找到随 Demo 提供的所有技能。
 SKILLS_ROOT = Path(__file__).parent / "assets" / "skills"
-# 将`Path(__file__).resolve().parents[3]`保存到 `PROJECT_ROOT`。
+# 把项目根目录提供给系统提示作为工作位置。
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 
-# 定义函数 `_frontmatter`。
+# 只读取简单的单行键值对，复杂 YAML 需要另行解析。
 def _frontmatter(text: str) -> dict[str, str]:
-    # 将调用 `match`保存到 `match`。
+    # 从文件第一行开始匹配，允许两条分隔线之间跨多行。
     match = re.match(r"^---\s*\n(.*?)\n---\s*", text, flags=re.DOTALL)
-    # 只有满足 `not match` 才进入此分支。
+    # 缺少完整的头部时无法生成目录介绍。
     if not match:
-        # 向调用方返回按下列键值组装字典。
+        # 返回空资料，让后面的扫描步骤跳过这份文件。
         return {}
-    # 声明`values`的类型，初始值由按下列键值组装字典给出。
+    # 按字段名收集技能信息。
     values: dict[str, str] = {}
-    # 遍历 `match.group(1).splitlines()`，当前元素赋给 `line`。
+    # 只逐行处理分隔线以内的内容。
     for line in match.group(1).splitlines():
-        # 只有满足 `':' not in line` 才进入此分支。
+        # 空行和没有键值关系的文字不属于这里的字段。
         if ":" not in line:
-            # 跳过循环余下的处理，继续下一项。
+            # 继续找下一项说明。
             continue
-        # 将调用 `split`保存到 `(key, value)`。
+        # 只在第一个冒号处分开，描述里的冒号保留。
         key, value = line.split(":", 1)
-        # 将移除文本首尾空白保存到 `values[key.strip()]`。
+        # 去掉字段两端的空白和包住文字的引号。
         values[key.strip()] = value.strip().strip("\"'")
-    # 向调用方返回`values`。
+    # 交给扫描步骤提取名称和用途。
     return values
 
 
-# 定义函数 `discover_skills`。
+# 建立供模型选择的技能目录，暂时不把正文发给模型。
 def discover_skills() -> list[dict[str, str]]:
-    # 文档字符串，说明当前类或函数的职责。
     """Return only skill names/descriptions/paths, not their full instruction bodies."""
-    # 只有满足 `not SKILLS_ROOT.exists()` 才进入此分支。
+    # 有些环境可能没有安装示例技能。
     if not SKILLS_ROOT.exists():
-        # 向调用方返回构造列表。
+        # 没有技能也允许继续普通问答。
         return []
-    # 声明技能的类型，初始值由构造列表给出。
+    # 每个有效技能在目录里占一项。
     skills: list[dict[str, str]] = []
-    # 遍历 `sorted(SKILLS_ROOT.rglob('SKILL.md'))`，当前元素赋给 `file_path`。
+    # 递归找说明书，排序让每次展示顺序一致。
     for file_path in sorted(SKILLS_ROOT.rglob("SKILL.md")):
-        # 将调用 `_frontmatter`保存到 `metadata`。
+        # 本地读取文件，只有头部信息进入索引。
         metadata = _frontmatter(file_path.read_text(encoding="utf-8"))
-        # 只有满足 `not metadata.get('name') or not metadata.get('description')` 才进入此分支。
+        # 没有名字或用途时模型无法判断何时选择它。
         if not metadata.get("name") or not metadata.get("description"):
-            # 跳过循环余下的处理，继续下一项。
+            # 跳过不完整的说明书，继续检查其他技能。
             continue
-        # 将调用 `as_posix`保存到 `relative`。
+        # 转成 read 工具能识别的 skills/ 路径。
         relative = file_path.relative_to(SKILLS_ROOT.parent).as_posix()
-        # 把元素追加到列表或事件日志。
+        # 保存名称、用途和正文位置，足够模型决定是否进一步阅读。
         skills.append({
-            # 在当前字典中设置名称：从元数据取名称。
             "name": metadata["name"],
-            # 在当前字典中设置供文档或模型阅读的说明：从元数据取供文档或模型阅读的说明。
             "description": metadata["description"],
-            # 在当前字典中设置路径：`relative`。
             "path": relative,
-        # 结束当前参数列表或数据容器，回到外层表达式。
         })
-    # 向调用方返回技能。
+    # 给系统提示提供当前可用的清单。
     return skills
 
 
-# 把规则和轻量技能索引组装为系统提示词，完整技能由模型在需要时读取。
+# 构造模型每轮看到的角色要求和使用工具的说明。
 def build_system_prompt() -> str:
-    # 将调用 `discover_skills`保存到 `skills`。
+    # 重新扫描当前目录，加入新技能后下次运行就能看到。
     skills = discover_skills()
-    # 将本行所列的表达式保存到 `skill_index`。
+    # 每行列出一个技能和路径，减少常驻输入。
     skill_index = "\n".join(
-        # 将变量插入模板生成文本。
         f"- {skill['name']}: {skill['description']} (read {skill['path']} when needed)"
-        # 为前面的推导表达式逐项提供输入。
         for skill in skills
-    # 文本 `- No skills discovered.`。
     ) or "- No skills discovered."
 
-    # 生成系统提示词，包含操作规则、已发现技能的索引和工作目录。
+    # 将目录和工作位置插入提示词，具体能力仍受工具函数限制。
     return f"""You are a concise coding and architecture assistant running in a Pi-inspired harness.
 Work with the user request; do not invent repository facts.
 

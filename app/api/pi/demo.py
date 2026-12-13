@@ -1,329 +1,275 @@
-# 提供 Agent 执行、会话查询、历史分支与手动压缩接口。
+# 从 run_demo 开始。一次用户提问可以触发多轮模型调用，后续请求用 session_id 继续。
 """FastAPI routes for the Pi-inspired Agent Harness learning demo."""
-# 推迟求值类型注解，使注解可引用后面才定义的类型。
+# 把类型标注留到稍后解析，这样可以先引用后面才定义的类。
 from __future__ import annotations
 
-# 从 `typing` 导入 `Any`。
+# 不同工具的参数和结果可能是文字、数字或对象，Any 表示这里不限定一种类型。
 from typing import Any
 
-# 从 `fastapi` 导入 `APIRouter`、`HTTPException`。
+# 把本组实验挂到 FastAPI 上，接口名称会出现在 Swagger 里。
 from fastapi import APIRouter, HTTPException
-# 从 `langchain_core.messages` 导入 `HumanMessage`、`SystemMessage`。
+# 将模型的任务说明和实际要处理的用户资料分开传入。
 from langchain_core.messages import HumanMessage, SystemMessage
-# 从 `pydantic` 导入 `BaseModel`、`Field`。
+# 用字段声明请求格式，让 FastAPI 在进入函数前检查参数。
 from pydantic import BaseModel, Field
 
-# 从 `app.api.langchain.deepseek` 导入 `get_deepseek_model`。
+# 复用项目配置创建对话模型，具体提问发生在后面的模型调用中。
 from app.api.langchain.deepseek import get_deepseek_model
-# 从 `.extensions` 导入 `DemoAuditExtension`、`ExtensionRegistry`。
+# 记录扩展见过的事件，并把扩展接入工具执行过程。
 from .extensions import DemoAuditExtension, ExtensionRegistry
-# 从 `.resources` 导入 `build_system_prompt`。
+# 每次运行前把角色说明和技能目录合成模型的开场要求。
 from .resources import build_system_prompt
-# 从 `.runtime` 导入 `PiAgentRuntime`。
+# 实际的多轮问答和工具调用都交给这个运行器。
 from .runtime import PiAgentRuntime
-# 从 `.session` 导入 `SessionStore`。
+# 通过会话编号打开已保存的历史，供下一次请求继续使用。
 from .session import SessionStore
-# 从 `.tools` 导入 `build_tools`。
+# 准备内置的读文件、写文件和查知识卡能力。
 from .tools import build_tools
 
-# 将调用 `APIRouter`保存到 `router`。
+# 把下面的接口放进同一个 Swagger 分组，方便按实验查找。
 router = APIRouter(prefix="/api/v1/pi", tags=["Pi Harness 学习 Demo"])
 
 
-# 声明 `PiRunRequest`，为 FastAPI 校验数据并生成文档结构。
+# 一次提问可以新开对话，也可以沿旧分支继续。
 class PiRunRequest(BaseModel):
-    # 声明用户问题的类型，初始值由给请求或响应字段附加默认值、说明或校验给出。
+    # 默认任务会用到技能、知识卡和文件读写，适合观察完整调用过程。
     query: str = Field(
-        # 传入缺省时使用的值：本行定义的文本。
         default=(
-            # 本行定义的文本。
             "先读取 skills/pi-core/SKILL.md，再查询 agent-loop 和 session-tree 知识卡。"
-            # 延续上面的表达式，将本行参数或数据一起交给当前操作。
             "把 Pi 的核心请求链路总结到 workspace/pi-summary.md，最后读回文件并总结。"
-        # 结束当前参数列表或数据容器，回到外层表达式。
         ),
-        # 传入最小长度：`1`。
         min_length=1,
-        # 传入最大长度：`3000`。
         max_length=3000,
-    # 结束当前参数列表或数据容器，回到外层表达式。
     )
-    # 声明会话标识的类型，初始值由空值 `None`给出。
+    # 第二次提问传回原编号才能接上历史。
     session_id: str | None = None
-    # 声明`max_turns`的类型，初始值由给请求或响应字段附加默认值、说明或校验给出。
+    # 一次用户提问可能要问模型多次，限制轮数防止反复调用工具。
     max_turns: int = Field(default=6, ge=1, le=12)
 
 
-# 声明 `PiBranchRequest`，为 FastAPI 校验数据并生成文档结构。
+# 切换分支时，路径已经指定会话，正文只需说明回到哪一条。
 class PiBranchRequest(BaseModel):
-    # 声明历史记录标识的类型，初始值由给请求或响应字段附加默认值、说明或校验给出。
+    # 填历史节点的 id，工具调用编号在这里无效。
     entry_id: str = Field(min_length=1, max_length=80)
 
 
-# 声明 `PiRunResponse`，为 FastAPI 校验数据并生成文档结构。
+# 把最终答案和得出答案的过程一起交给 Swagger。
 class PiRunResponse(BaseModel):
-    # 声明会话标识的类型。
+    # 下次追问、压缩和切分支都用它找到同一棵树。
     session_id: str
-    # 声明最终回答的类型。
+    # 模型最终回答，达到上限时也可能是停止提示。
     reply: str
-    # 声明事件列表的类型。
+    # 按发生顺序记录本次运行，从开始一直到结束。
     events: list[dict[str, Any]]
-    # 声明工具工具调用列表的类型。
+    # 每次实际尝试的工具及其参数、结果预览和错误标记。
     tool_calls: list[dict[str, Any]]
-    # 声明`extension_audit`的类型。
+    # 从扩展角度核对它看到了哪些事件和工具调用。
     extension_audit: dict[str, Any]
-    # 声明会话的类型。
+    # 这里可以对照当前分支和其他分支留下的历史。
     session: dict[str, Any]
 
 
-# 定义函数 `_open_existing_session`。
+# 查询和切分支必须找到旧会话，不能输错编号就新建空会话。
 def _open_existing_session(session_id: str) -> SessionStore:
-    # 只有满足 `not SessionStore.exists(session_id)` 才进入此分支。
+    # 先检查有没有对应的历史文件。
     if not SessionStore.exists(session_id):
-        # 向 HTTP 客户端返回指定状态码与错误信息。
+        # 返回未找到，提醒调用者检查路径里的编号。
         raise HTTPException(status_code=404, detail="Session 不存在")
-    # 尝试执行下方逻辑，发生异常时转交对应处理分支。
+    # 找到文件之后还要能正确打开会话。
     try:
-        # 向调用方返回调用 `SessionStore`。
+        # 从本地记录恢复整棵树和当前选中的末端。
         return SessionStore(session_id)
-    # 捕获 `ValueError`，按此分支处理。
+    # 参数格式或当前进度不满足这一步的要求。
     except ValueError as exc:
-        # 向 HTTP 客户端返回指定状态码与错误信息。
+        # 请求参数有误，把原因返回给调用者核对。
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-# 定义函数 `_content_text`。
+# 从模型返回的不同消息格式中提取摘要正文。
 def _content_text(content: Any) -> str:
-    # 只有满足 `isinstance(content, str)` 才进入此分支。
+    # 有的模型直接返回一整段文字。
     if isinstance(content, str):
-        # 向调用方返回正文。
+        # 这种情况无需再拆分。
         return content
-    # 只有满足 `isinstance(content, list)` 才进入此分支。
+    # 另一些模型把回答分成多个内容块。
     if isinstance(content, list):
-        # 向调用方返回用指定分隔符连接文本。
+        # 只拼接标记为文本的片段，忽略其他内容。
         return "\n".join(
-            # 转换为字符串。
             str(item.get("text", ""))
-            # 为前面的推导表达式逐项提供输入。
             for item in content
-            # 仅保留符合此条件的元素。
             if isinstance(item, dict) and item.get("type") == "text"
-        # 结束当前参数列表或数据容器，回到外层表达式。
         )
-    # 向调用方返回转换为字符串。
+    # 其他格式保留其可打印的文字表示。
     return str(content)
 
 
-# 将下方处理函数登记到 FastAPI 路由。
+# 在 Swagger 里用 POST /run 进入下面的实验。
 @router.post("/run", response_model=PiRunResponse, summary="运行 Pi Agent Loop Demo")
-# 定义异步函数 `run_demo`。
+# 一次 HTTP 请求启动一个新运行器，历史由会话对象跨请求保存。
 async def run_demo(req: PiRunRequest) -> PiRunResponse:
-    # 尝试执行下方逻辑，发生异常时转交对应处理分支。
+    # 在开始对话前先检查会话和模型是否可用。
     try:
-        # 将调用 `SessionStore`保存到 `session`。
+        # 有编号就沿用它，没有就为这次对话生成新编号。
         session = SessionStore(req.session_id)
-        # 将取得项目配置的 DeepSeek 模型对象保存到 `model`。
+        # 准备支持工具调用的对话模型。
         model = get_deepseek_model()
-    # 捕获 `ValueError`，按此分支处理。
+    # 参数格式或当前进度不满足这一步的要求。
     except ValueError as exc:
-        # 向 HTTP 客户端返回指定状态码与错误信息。
+        # 请求参数有误，把原因返回给调用者核对。
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # 捕获 `RuntimeError`，按此分支处理。
+    # 运行所需的服务或配置可能暂时不可用。
     except RuntimeError as exc:
-        # 向 HTTP 客户端返回指定状态码与错误信息。
+        # 把服务不可用的原因放进响应，方便检查运行配置。
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    # 将调用 `DemoAuditExtension`保存到 `audit`。
+    # 每次新建审计记录，避免混入上次请求的事件。
     audit = DemoAuditExtension()
-    # 将调用 `ExtensionRegistry`保存到 `extensions`。
+    # 后续由这个注册表按顺序通知各个扩展。
     extensions = ExtensionRegistry([audit])
-    # 将调用 `PiAgentRuntime`保存到 `runtime`。
+    # 把模型、历史、工具、提示词和扩展交给同一个循环管理。
     runtime = PiAgentRuntime(
-        # 传入模型：模型。
+        # 模型根据当前分支里的对话决定是直接回答还是先请求工具。
         model=model,
-        # 传入会话：会话。
+        # 用同一个会话读旧消息和写新消息，下一轮才能看到刚才的工具结果。
         session=session,
-        # 传入工具列表：调用 `build_tools`。
+        # 先提供内置工具，PiAgentRuntime 初始化时会合并扩展提供的工具。
         tools=build_tools(),
-        # 传入系统提示词：调用 `build_system_prompt`。
+        # 这里只加入技能目录，正文留到模型实际调用 read 再读取。
         system_prompt=build_system_prompt(),
-        # 传入扩展列表：扩展列表。
+        # 运行器稍后会询问这些扩展是否要补充提示或阻止某次调用。
         extensions=extensions,
-        # 传入`max_turns`：本次请求的`max_turns`。
+        # 控制一次 HTTP 请求内模型能回答几轮，和历史里有几条用户问题无关。
         max_turns=req.max_turns,
-    # 结束当前参数列表或数据容器，回到外层表达式。
     )
-    # 尝试执行下方逻辑，发生异常时转交对应处理分支。
+    # 执行失败时也要让 Swagger 看到具体原因。
     try:
-        # 将等待异步结果：调用 `run`保存到 `result`。
+        # 等待整个问答过程结束，中间可能多次调用工具。
         result = await runtime.run(req.query)
-    # 捕获 `Exception`，按此分支处理。
+    # 捕获运行器没能自行处理的故障。
     except Exception as exc:
-        # 向 HTTP 客户端返回指定状态码与错误信息。
+        # 用 502 区分运行失败和前面提交参数的问题。
         raise HTTPException(
-            # 传入`status_code`：`502`。
             status_code=502,
-            # 传入`detail`：将变量插入模板生成文本。
             detail=f"Pi Demo 执行失败：{type(exc).__name__}: {exc}",
-        # `exc`。
         ) from exc
 
-    # 向调用方返回调用 `PiRunResponse`。
+    # 从运行器取答案和轨迹，从审计扩展取它亲自观察的事件。
     return PiRunResponse(
-        # 传入会话标识：会话的会话标识。
         session_id=session.session_id,
-        # 传入最终回答：从结果取最终回答。
         reply=result["reply"],
-        # 传入事件列表：从结果取事件列表。
         events=result["events"],
-        # 传入工具工具调用列表：从结果取工具工具调用列表。
         tool_calls=result["tool_calls"],
-        # 传入`extension_audit`：按下列键值组装字典。
         extension_audit={
-            # 在当前字典中设置`events_seen`：`audit`的事件列表。
             "events_seen": audit.events,
-            # 在当前字典中设置工具工具调用列表：`audit`的工具工具调用列表。
             "tool_calls": audit.tool_calls,
-        # 结束当前参数列表或数据容器，回到外层表达式。
         },
-        # 传入会话：从结果取会话。
         session=result["session"],
-    # 结束当前参数列表或数据容器，回到外层表达式。
     )
 
 
-# 将下方处理函数登记到 FastAPI 路由。
+# 在 Swagger 里用 GET /sessions/{session_id} 进入下面的实验。
 @router.get("/sessions/{session_id}", summary="查看 Session JSONL 树与当前分支")
-# 定义函数 `get_session`。
+# 查看已保存的会话，无需请求模型。
 def get_session(session_id: str) -> dict[str, Any]:
-    # 向调用方返回调用 `describe`。
+    # 返回整棵树、当前分支和末端编号。
     return _open_existing_session(session_id).describe()
 
 
-# 将下方处理函数登记到 FastAPI 路由。
+# 在 Swagger 里用 POST /sessions/{session_id}/branch 进入下面的实验。
 @router.post("/sessions/{session_id}/branch", summary="从历史 entry 创建新分支")
-# 定义函数 `branch_session`。
+# 先把阅读位置移回旧节点，下次提问才真正产生另一条路径。
 def branch_session(session_id: str, req: PiBranchRequest) -> dict[str, Any]:
-    # 将调用 `_open_existing_session`保存到 `session`。
+    # 只在用户指定的会话里寻找目标。
     session = _open_existing_session(session_id)
-    # 尝试执行下方逻辑，发生异常时转交对应处理分支。
+    # 目标编号可能来自另一段对话。
     try:
-        # 调用 `branch`。
+        # 将指定节点设为下一条消息的父节点。
         session.branch(req.entry_id)
-    # 捕获 `ValueError`，按此分支处理。
+    # 当前历史里找不到这个节点。
     except ValueError as exc:
-        # 向 HTTP 客户端返回指定状态码与错误信息。
+        # 返回未找到，提醒调用者检查路径里的编号。
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    # 向调用方返回调用 `describe`。
+    # 对比 active_branch 和 all_entries 可以看到原来的后续消息仍在。
     return session.describe()
 
 
-# 将下方处理函数登记到 FastAPI 路由。
+# 在 Swagger 里用 POST /sessions/{session_id}/compact 进入下面的实验。
 @router.post("/sessions/{session_id}/compact", summary="摘要旧历史并保留最近一轮")
-# 定义异步函数 `compact_session`。
+# 手动把旧轮次变成摘要，最近一次用户提问及其后续原样保留。
 async def compact_session(session_id: str) -> dict[str, Any]:
-    # 将调用 `_open_existing_session`保存到 `session`。
+    # 防止不小心给一个空会话生成摘要。
     session = _open_existing_session(session_id)
-    # 将调用 `get_branch`保存到 `branch`。
+    # 只压缩当前选择的路径，不混入其他分支。
     branch = session.get_branch()
-    # 将遍历来源并按表达式提取所需数据保存到 `user_entries`。
+    # 按用户消息划分轮次，工具调用再多也不算下一次提问。
     user_entries = [
-        # 历史记录。
         entry for entry in branch
-        # 仅保留符合此条件的元素。
         if entry.get("type") == "message"
-        # `entry.get('message', {}).get('role') == 'user'`。
         and entry.get("message", {}).get("role") == "user"
-    # 结束当前参数列表或数据容器，回到外层表达式。
     ]
-    # 只有满足 `len(user_entries) < 2` 才进入此分支。
+    # 只有一轮时，保留最近一轮就没有旧内容可压缩。
     if len(user_entries) < 2:
-        # 向 HTTP 客户端返回指定状态码与错误信息。
+        # 用 409 提醒调用者带上原 session_id 再问一次。
         raise HTTPException(
-            # 传入`status_code`：`409`。
             status_code=409,
-            # 传入`detail`：文本 `至少需要两轮用户消息，才能压缩较早的历史`。
             detail="至少需要两轮用户消息，才能压缩较早的历史",
-        # 结束当前参数列表或数据容器，回到外层表达式。
         )
 
-    # 将从从`user_entries`取`-1`取标识保存到 `first_kept_entry_id`。
+    # 最后一条用户消息就是保留段的第一条。
     first_kept_entry_id = user_entries[-1]["id"]
-    # 将调用 `next`保存到 `cut_index`。
+    # 按编号找到它在当前分支中的位置。
     cut_index = next(
-        # 索引。
         index for index, entry in enumerate(branch)
-        # 仅保留符合此条件的元素。
         if entry.get("id") == first_kept_entry_id
-    # 结束当前参数列表或数据容器，回到外层表达式。
     )
-    # 将从会话分支取`:cut_index`保存到 `old_entries`。
+    # 切片不包含切点本身，所以最新提问不会被拿去摘要。
     old_entries = branch[:cut_index]
-    # 将调用 `format_entries`保存到 `transcript`。
+    # 把旧消息、角色和工具信息整理成模型能读的记录。
     transcript = session.format_entries(old_entries)
-    # 只有满足 `not transcript.strip()` 才进入此分支。
+    # 即使有节点，也可能没有可总结的文字。
     if not transcript.strip():
-        # 向 HTTP 客户端返回指定状态码与错误信息。
+        # 当前状态不能执行这个动作，返回具体冲突原因。
         raise HTTPException(status_code=409, detail="没有可压缩的旧历史")
 
-    # 尝试执行下方逻辑，发生异常时转交对应处理分支。
+    # 单独向模型发一次摘要请求，这一步可能失败。
     try:
-        # 将取得项目配置的 DeepSeek 模型对象保存到 `model`。
+        # 沿用项目的对话模型配置。
         model = get_deepseek_model()
-        # 将等待异步结果：等待模型或异步工具完成调用保存到 `response`。
+        # 系统消息说明要保留的事实，用户消息最多携带前 24000 个字符。
         response = await model.ainvoke([
-            # 构造模型使用的系统指令。
             SystemMessage(
-                # 传入正文：本行定义的文本。
                 content=(
-                    # 本行定义的文本。
                     "你负责压缩 Agent 对话历史。保留目标、约束、关键事实、已完成工作、"
-                    # 延续上面的表达式，将本行参数或数据一起交给当前操作。
                     "关键决策和下一步。不要编造，不要遗漏仍影响后续工作的约束。"
-                # 结束当前参数列表或数据容器，回到外层表达式。
                 )
-            # 结束当前参数列表或数据容器，回到外层表达式。
             ),
-            # 传入正文：从`transcript`取`:24000`。
             HumanMessage(content=transcript[:24000]),
-        # 结束当前参数列表或数据容器，回到外层表达式。
         ])
-    # 捕获 `RuntimeError`，按此分支处理。
+    # 运行所需的服务或配置可能暂时不可用。
     except RuntimeError as exc:
-        # 向 HTTP 客户端返回指定状态码与错误信息。
+        # 把服务不可用的原因放进响应，方便检查运行配置。
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    # 捕获 `Exception`，按此分支处理。
+    # 其他摘要生成异常也不能当成成功压缩。
     except Exception as exc:
-        # 向 HTTP 客户端返回指定状态码与错误信息。
+        # 返回失败原因，此时还没有追加摘要节点。
         raise HTTPException(
-            # 传入`status_code`：`502`。
             status_code=502,
-            # 传入`detail`：将变量插入模板生成文本。
             detail=f"生成摘要失败：{type(exc).__name__}: {exc}",
-        # `exc`。
         ) from exc
 
-    # 将调用 `_content_text`保存到 `summary`。
+    # 取出生成的纯文本，方便下次作为背景插入。
     summary = _content_text(response.content)
-    # 将追加带保留边界的压缩记录保存到 `entry`。
+    # 把摘要、保留起点和粗略用量写成新节点，旧消息不删除。
     entry = session.append_compaction(
-        # 传入摘要：摘要。
         summary=summary,
-        # 传入压缩后首条保留记录的标识：压缩后首条保留记录的标识。
         first_kept_entry_id=first_kept_entry_id,
-        # 传入`tokens_before`：调用 `max`。
+        # 按每 4 个字符粗估一个 token，仅供观察趋势，不能作为真实计费用量。
         tokens_before=max(1, len(transcript) // 4),
-    # 结束当前参数列表或数据容器，回到外层表达式。
     )
-    # 向调用方返回按下列键值组装字典。
+    # 返回新节点和保留边界，便于在 Swagger 中沿编号核对。
     return {
-        # 在当前字典中设置`compaction_entry_id`：从历史记录取标识。
         "compaction_entry_id": entry["id"],
-        # 在当前字典中设置摘要：摘要。
         "summary": summary,
-        # 在当前字典中设置压缩后首条保留记录的标识：压缩后首条保留记录的标识。
         "first_kept_entry_id": first_kept_entry_id,
-        # 在当前字典中设置会话：调用 `describe`。
         "session": session.describe(),
-    # 结束当前参数列表或数据容器，回到外层表达式。
     }

@@ -1,0 +1,209 @@
+{
+  "main": {
+    "id": "b9e77e89e708c566",
+    "type": "split",
+    "children": [
+      {
+        "id": "4327af92ecfc3a34",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "bd82aa17fffb81f1",
+            "type": "leaf",
+            "state": {
+              "type": "markdown",
+              "state": {
+                "file": "app/api/deepagents/README.md",
+                "mode": "source",
+                "source": false
+              },
+              "icon": "lucide-file",
+              "title": "README"
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "vertical"
+  },
+  "left": {
+    "id": "1261023a2184717f",
+    "type": "split",
+    "children": [
+      {
+        "id": "a7300ab2efd450d6",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "a889d97cc9abb287",
+            "type": "leaf",
+            "state": {
+              "type": "file-explorer",
+              "state": {
+                "sortOrder": "alphabetical",
+                "autoReveal": false,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-folder-closed",
+              "title": "文件列表"
+            }
+          },
+          {
+            "id": "70cb63e0f872dd3b",
+            "type": "leaf",
+            "state": {
+              "type": "search",
+              "state": {
+                "query": "",
+                "matchingCase": false,
+                "explainSearch": false,
+                "collapseAll": false,
+                "extraContext": false,
+                "sortOrder": "alphabetical"
+              },
+              "icon": "lucide-search",
+              "title": "搜索"
+            }
+          },
+          {
+            "id": "15728d65754eba0f",
+            "type": "leaf",
+            "state": {
+              "type": "bookmarks",
+              "state": {
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-bookmark",
+              "title": "书签"
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "horizontal",
+    "width": 300
+  },
+  "right": {
+    "id": "476fedb77d2909e9",
+    "type": "split",
+    "children": [
+      {
+        "id": "b77c998054994c2f",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "62b4da444867a6a1",
+            "type": "leaf",
+            "state": {
+              "type": "backlink",
+              "state": {
+                "file": "app/api/deepagents/README.md",
+                "collapseAll": false,
+                "extraContext": false,
+                "sortOrder": "alphabetical",
+                "showSearch": false,
+                "searchQuery": "",
+                "backlinkCollapsed": false,
+                "unlinkedCollapsed": true
+              },
+              "icon": "links-coming-in",
+              "title": "反向链接"
+            }
+          },
+          {
+            "id": "26c12110fd19197a",
+            "type": "leaf",
+            "state": {
+              "type": "outgoing-link",
+              "state": {
+                "file": "app/api/deepagents/README.md",
+                "linksCollapsed": false,
+                "unlinkedCollapsed": true
+              },
+              "icon": "links-going-out",
+              "title": "出链"
+            }
+          },
+          {
+            "id": "61a16679e5d4f454",
+            "type": "leaf",
+            "state": {
+              "type": "tag",
+              "state": {
+                "sortOrder": "frequency",
+                "useHierarchy": true,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-tags",
+              "title": "标签"
+            }
+          },
+          {
+            "id": "d4dc7a1dc3ac87f2",
+            "type": "leaf",
+            "state": {
+              "type": "all-properties",
+              "state": {
+                "sortOrder": "frequency",
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-archive",
+              "title": "添加笔记属性"
+            }
+          },
+          {
+            "id": "8bf96dcbfe4f1909",
+            "type": "leaf",
+            "state": {
+              "type": "outline",
+              "state": {
+                "file": "app/api/deepagents/README.md",
+                "followCursor": false,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-list",
+              "title": "大纲"
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "horizontal",
+    "width": 300,
+    "collapsed": true
+  },
+  "left-ribbon": {
+    "hiddenItems": {
+      "switcher:打开快速切换": false,
+      "graph:查看关系图谱": false,
+      "canvas:新建白板": false,
+      "daily-notes:打开/创建今天的日记": false,
+      "templates:插入模板": false,
+      "command-palette:打开命令面板": false,
+      "bases:新建数据库": false
+    }
+  },
+  "active": "bd82aa17fffb81f1",
+  "lastOpenFiles": [
+    "docs/harness-demo-gap-analysis.md",
+    "docs",
+    "app/api/deepagents/__pycache__/compaction.cpython-314.pyc",
+    "app/api/deepagents/compaction.py",
+    "app/api/deepagents/__pycache__/backends.cpython-314.pyc",
+    "app/api/deepagents/__pycache__/harness.cpython-314.pyc",
+    "app/api/deepagents/harness.py",
+    "app/api/deepagents/backends.py",
+    "app/api/deepagents/__pycache__/patterns.cpython-314.pyc",
+    "app/api/deepagents/patterns.py",
+    "app/api/deepseek_harness/__pycache__/tools.cpython-314.pyc",
+    "app/api/deepseek_harness/README.md",
+    "app/api/pi/README.md",
+    "app/api/deepagents/README.md",
+    "ROADMAP.md"
+  ]
+}

@@ -1,429 +1,353 @@
-# 按模型轮次推进 Agent，流式收集模型响应，并处理工具调用。
+# 从底部 run 开始读。模型提出工具请求后，程序执行它并把结果写回历史，然后模型才有依据继续回答。
 """Pi-inspired Agent Loop: model request -> tool execution -> next turn."""
-# 推迟求值类型注解，使注解可引用后面才定义的类型。
+# 把类型标注留到稍后解析，这样可以先引用后面才定义的类。
 from __future__ import annotations
 
-# 导入 `asyncio`，供本模块调用。
+# 让等待中的操作交出执行机会，其他任务可以继续。
 import asyncio
-# 导入 `uuid`，供本模块调用。
+# 为不同任务生成独立编号，后续用编号关联请求和结果。
 import uuid
-# 从 `dataclasses` 导入 `dataclass`、`field`。
+# 用字段描述一份记录，Python 会自动生成接收这些字段的构造方法。
 from dataclasses import dataclass, field
-# 从 `datetime` 导入 `datetime`、`timezone`。
+# 给记录加上带时区的时间，便于按时间追踪一次运行。
 from datetime import datetime, timezone
-# 从 `typing` 导入 `Any`。
+# 不同工具的参数和结果可能是文字、数字或对象，Any 表示这里不限定一种类型。
 from typing import Any
 
-# 从 `langchain_core.messages` 导入 `AIMessage`、`AIMessageChunk`、`BaseMessage`、`HumanMessage`、`SystemMessage`、`ToolMessage`。
+# 区分用户文字、模型回复片段、完整回复和工具结果。
 from langchain_core.messages import (
-    # 延续上面的表达式，将本行参数或数据一起交给当前操作。
     AIMessage,
-    # 延续上面的表达式，将本行参数或数据一起交给当前操作。
     AIMessageChunk,
-    # 延续上面的表达式，将本行参数或数据一起交给当前操作。
     BaseMessage,
-    # 延续上面的表达式，将本行参数或数据一起交给当前操作。
     HumanMessage,
-    # 延续上面的表达式，将本行参数或数据一起交给当前操作。
     SystemMessage,
-    # 延续上面的表达式，将本行参数或数据一起交给当前操作。
     ToolMessage,
-# 结束当前参数列表或数据容器，回到外层表达式。
 )
-# 从 `langchain_core.tools` 导入 `BaseTool`。
+# 让不同来源的工具可以放在同一份清单中。
 from langchain_core.tools import BaseTool
 
-# 从 `.extensions` 导入 `ExtensionRegistry`。
+# 扩展通过这个入口加入工具、补充提示或拦截写入。
 from .extensions import ExtensionRegistry
-# 从 `.session` 导入 `SessionStore`。
+# 通过会话编号打开已保存的历史，供下一次请求继续使用。
 from .session import SessionStore
 
 
-# 定义函数 `_content_text`。
+# 把回复片段和工具结果统一整理为文字。
 def _content_text(content: Any) -> str:
-    # 只有满足 `isinstance(content, str)` 才进入此分支。
+    # 普通文字已经可以直接展示。
     if isinstance(content, str):
-        # 向调用方返回正文。
+        # 保留原始换行和空格。
         return content
-    # 只有满足 `isinstance(content, list)` 才进入此分支。
+    # 模型也可能返回多个不同类型的内容块。
     if isinstance(content, list):
-        # 向调用方返回用指定分隔符连接文本。
+        # 只抽取文本块，按原顺序拼接。
         return "\n".join(
-            # 转换为字符串。
             str(item.get("text", ""))
-            # 为前面的推导表达式逐项提供输入。
             for item in content
-            # 仅保留符合此条件的元素。
             if isinstance(item, dict) and item.get("type") == "text"
-        # 结束当前参数列表或数据容器，回到外层表达式。
         )
-    # 向调用方返回转换为字符串。
+    # 其他对象先转成可展示的文字。
     return str(content)
 
 
-# 根据字段声明生成构造方法等基础方法。
+# 根据下面的字段自动创建初始化方法。
 @dataclass
-# 声明 `AgentState`，把相关状态和操作放在一起。
+# 记录当前运行到哪里，长期历史另由 SessionStore 保存。
 class AgentState:
-    # 文档字符串，说明当前类或函数的职责。
     """Small state snapshot similar to pi-agent-core's AgentState."""
 
-    # 声明`is_running`的类型，初始值由`False`给出。
+    # 防止同一个运行器同时开始两次请求。
     is_running: bool = False
-    # 声明模型轮次的类型，初始值由`0`给出。
+    # 还没请求模型时记为第 0 轮。
     turn: int = 0
-    # 声明待处理项工具工具调用列表的类型，初始值由调用 `field`给出。
+    # 每个实例单独创建集合，记下已开始但还没交回结果的调用编号。
     pending_tool_calls: set[str] = field(default_factory=set)
 
 
-# 声明 `PiAgentRuntime`，把相关状态和操作放在一起。
+# 协调一次用户提问中的多轮模型请求与工具执行。
 class PiAgentRuntime:
-    # 文档字符串，说明当前类或函数的职责。
     """Stateful loop wrapper; the SessionStore remains the canonical transcript."""
 
-    # 定义函数 `__init__`，接收依赖并初始化实例字段。
+    # 先安装本次需要的工具和扩展，再等待用户问题。
     def __init__(
-        # 声明参数`self`及其预期类型。
         self,
-        # 声明参数模型及其预期类型。
         model: Any,
-        # 声明参数会话及其预期类型。
         session: SessionStore,
-        # 声明参数工具列表及其预期类型。
         tools: list[BaseTool],
-        # 声明参数系统提示词及其预期类型。
         system_prompt: str,
-        # 声明参数扩展列表及其预期类型。
         extensions: ExtensionRegistry,
-        # 声明参数`max_turns`及其预期类型。
         max_turns: int = 6,
-    # 结束当前参数列表或数据容器，回到外层表达式。
     ):
-        # 将模型保存到 `self.model`。
+        # 保留未绑定工具的模型对象。
         self.model = model
-        # 将会话保存到 `self.session`。
+        # 历史交给会话管理，换一次请求也能继续。
         self.session = session
-        # 将调用 `build_tools`保存到 `self.tools`。
+        # 先把扩展提供的工具合进内置清单。
         self.tools = extensions.build_tools(tools)
-        # 将遍历来源并按表达式提取所需数据保存到 `self.tools_by_name`。
+        # 按名字索引，模型说要 read 时能找到对应函数。
         self.tools_by_name = {tool.name: tool for tool in self.tools}
-        # 将将工具签名绑定到模型请求保存到 `self.bound_model`。
+        # 把可选名称和参数格式告诉模型，这一步不会真正执行工具。
         self.bound_model = model.bind_tools(self.tools)
-        # 将系统提示词保存到 `self.system_prompt`。
+        # 保留基础要求，每轮都从这一版开始加临时提示。
         self.system_prompt = system_prompt
-        # 将扩展列表保存到 `self.extensions`。
+        # 事件通知和工具检查都经过同一组扩展。
         self.extensions = extensions
-        # 将`max_turns`保存到 `self.max_turns`。
+        # 限制这次最多向模型提问几轮。
         self.max_turns = max_turns
-        # 将调用 `AgentState`保存到 `self.state`。
+        # 轮数和未完成调用只属于当前运行器。
         self.state = AgentState()
-        # 声明`self.events`的类型，初始值由构造列表给出。
+        # 按发生顺序收集过程，结束后一次返回给 Swagger。
         self.events: list[dict[str, Any]] = []
-        # 声明`self.tool_calls`的类型，初始值由构造列表给出。
+        # 单独收集工具结果，方便直接检查有没有实际执行。
         self.tool_calls: list[dict[str, Any]] = []
 
-    # 定义异步函数 `_emit`。
+    # 运行器每到一个关键步骤就从这里发通知。
     async def _emit(self, event_type: str, **payload: Any) -> None:
-        # 将按下列键值组装字典保存到 `event`。
+        # 把事件类型、发生时间和这次特有的字段放在一起。
         event = {
-            # 在当前字典中设置`type`：`event_type`。
             "type": event_type,
-            # 在当前字典中设置`timestamp`：转为 ISO 格式的时间字符串。
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            # 事件载荷。
             **payload,
-        # 结束当前参数列表或数据容器，回到外层表达式。
         }
-        # 把元素追加到列表或事件日志。
+        # 留一份给接口最终展示。
         self.events.append(event)
-        # 等待异步结果：把事件交给已注册的监听器。
+        # 同时通知扩展，让它在任务执行中就能观察事件。
         await self.extensions.emit(event)
 
-    # 定义异步函数 `_stream_assistant`。
+    # 一边收模型发来的片段，一边拼出能执行的完整回答。
     async def _stream_assistant(self, messages: list[Any]) -> AIMessage:
-        # 文档字符串，说明当前类或函数的职责。
         """Collect provider chunks while exposing text deltas as lifecycle events."""
-        # 等待异步结果：调用 `_emit`。
+        # 先通知扩展模型开始回答。
         await self._emit("message_start", role="assistant")
-        # 声明`aggregate`的类型，初始值由空值 `None`给出。
+        # 尚未收到片段时没有可合并的内容。
         aggregate: Any = None
 
-        # 遍历 `self.bound_model.astream(messages)`，当前元素赋给 `chunk`。
+        # 异步等下一段文字或工具参数到达。
         async for chunk in self.bound_model.astream(messages):
-            # 将`chunk if aggregate is None else aggregate + chunk`保存到 `aggregate`。
+            # 首段作为起点，后续用消息对象的加法合并文字和分段到达的工具参数。
             aggregate = chunk if aggregate is None else aggregate + chunk
-            # 将调用 `_content_text`保存到 `delta`。
+            # 单独取本次新增的文字，避免重复显示以前的段落。
             delta = _content_text(getattr(chunk, "content", ""))
-            # 只有满足 `delta` 才进入此分支。
+            # 有些片段只有工具参数，不产生文本更新。
             if delta:
-                # 等待异步结果：调用 `_emit`。
+                # 只把新文字交给事件监听者，HTTP 仍在最后统一返回。
                 await self._emit("message_update", delta=delta)
 
-        # 只有满足 `aggregate is None` 才进入此分支。
+        # 一个片段都没收到就无法判断模型想做什么。
         if aggregate is None:
-            # 报告当前流程无法继续的原因。
+            # 让外层按执行失败处理，避免当成空回答结束。
             raise RuntimeError("模型没有返回任何内容")
 
-        # 只有满足 `isinstance(aggregate, AIMessageChunk)` 才进入此分支。
+        # 拼好的对象可能仍是流式片段类型。
         if isinstance(aggregate, AIMessageChunk):
-            # 将调用 `to_message`保存到 `message`。
+            # 转换成可写入会话的完整消息。
             message = aggregate.to_message()
-        # 只有满足 `isinstance(aggregate, AIMessage)` 才进入此分支。
+        # 有的模型适配器已经直接返回完整消息。
         elif isinstance(aggregate, AIMessage):
-            # 将`aggregate`保存到 `message`。
+            # 无需再次拼装。
             message = aggregate
-        # 前面的条件不成立时执行此分支。
+        # 兼容其他带正文和工具参数的返回对象。
         else:
-            # 将构造助手消息保存到 `message`。
+            # 保留回复文字和工具调用，两者都要交给下一步。
             message = AIMessage(
-                # 传入正文：调用 `_content_text`。
                 content=_content_text(getattr(aggregate, "content", "")),
-                # 传入工具工具调用列表：调用 `getattr`。
                 tool_calls=getattr(aggregate, "tool_calls", []),
-            # 结束当前参数列表或数据容器，回到外层表达式。
             )
 
-        # 只有满足 `not isinstance(message, AIMessage)` 才进入此分支。
+        # 再检查转换后的类型是否符合历史存储要求。
         if not isinstance(message, AIMessage):
-            # 将构造助手消息保存到 `message`。
+            # 统一成助手消息，后面的流程就能用同一套读取方式。
             message = AIMessage(
-                # 传入正文：调用 `_content_text`。
                 content=_content_text(getattr(message, "content", "")),
-                # 传入工具工具调用列表：调用 `getattr`。
                 tool_calls=getattr(message, "tool_calls", []),
-            # 结束当前参数列表或数据容器，回到外层表达式。
             )
 
-        # 等待异步结果：调用 `_emit`。
+        # 通知监听者本轮回答结束，并附上提出的工具数量。
         await self._emit(
-            # 文本 `message_end`。
             "message_end",
-            # 传入消息角色：文本 `assistant`。
             role="assistant",
-            # 传入工具工具调用数量：计算元素或字符数量。
             tool_call_count=len(getattr(message, "tool_calls", []) or []),
-        # 结束当前参数列表或数据容器，回到外层表达式。
         )
-        # 向调用方返回消息。
+        # 让主循环决定执行工具还是直接结束。
         return message
 
-    # 定义异步函数 `_execute_tool`。
+    # 处理一次工具请求，即使失败也给模型一条对应回执。
     async def _execute_tool(self, call: dict[str, Any]) -> ToolMessage:
-        # 将转换为字符串保存到 `call_id`。
+        # 优先用原编号，缺失时补一个编号供本次追踪。
         call_id = str(call.get("id") or uuid.uuid4().hex)
-        # 将转换为字符串保存到 `name`。
+        # 取模型选中的工具名称，用它查找对应函数。
         name = str(call.get("name") or "")
-        # 将从工具调用读取工具参数保存到 `raw_args`。
+        # 先看模型提交了什么参数。
         raw_args = call.get("args")
-        # 将`raw_args if isinstance(raw_args, dict) else {}`保存到 `args`。
+        # 工具要求按字段传参，格式不符时交给后续校验处理。
         args = raw_args if isinstance(raw_args, dict) else {}
 
-        # 调用 `add`。
+        # 记为执行中，直到拿到成功或失败结果。
         self.state.pending_tool_calls.add(call_id)
-        # 等待异步结果：调用 `_emit`。
+        # 通知扩展这一次尝试的名字、编号和参数。
         await self._emit(
-            # 文本 `tool_execution_start`。
             "tool_execution_start",
-            # 传入工具调用标识：工具调用标识。
             tool_call_id=call_id,
-            # 传入工具名称：名称。
             tool_name=name,
-            # 传入工具参数：工具参数。
             args=args,
-        # 结束当前参数列表或数据容器，回到外层表达式。
         )
 
-        # 将等待异步结果：调用 `before_tool_call`保存到 `reason`。
+        # 先等扩展判断能否执行，例如写入是否超出范围。
         reason = await self.extensions.before_tool_call(name, args)
-        # 将`False`保存到 `is_error`。
+        # 后续如果被拦截或报错，再把标记改为失败。
         is_error = False
-        # 只有满足 `reason` 才进入此分支。
+        # 扩展给出拒绝原因时，不能继续调用函数。
         if reason:
-            # 将将变量插入模板生成文本保存到 `result`。
+            # 将原因写成模型能读懂的回执。
             result = f"Blocked by extension: {reason}"
-            # 将`True`保存到 `is_error`。
+            # 审计记录里也要标出这次未成功。
             is_error = True
-        # 前面的条件不成立时执行此分支。
+        # 扩展没有拦截才去找工具。
         else:
-            # 将按键读取字典值，缺少该键时使用默认值保存到 `tool`。
+            # 按模型给出的名字取装配好的对象。
             tool = self.tools_by_name.get(name)
-            # 只有满足 `tool is None` 才进入此分支。
+            # 模型也可能请求了根本没注册的工具。
             if tool is None:
-                # 将将变量插入模板生成文本保存到 `result`。
+                # 告诉模型哪个名字无法识别。
                 result = f"Unknown tool: {name}"
-                # 将`True`保存到 `is_error`。
+                # 区分工具不存在和工具正常返回的文本。
                 is_error = True
-            # 前面的条件不成立时执行此分支。
+            # 找到对应函数后尝试实际执行。
             else:
-                # 尝试执行下方逻辑，发生异常时转交对应处理分支。
+                # 单次工具报错不应让整次对话丢失。
                 try:
-                    # 将等待异步结果：等待模型或异步工具完成调用保存到 `raw_result`。
+                    # 异步等待工具校验参数并完成操作。
                     raw_result = await tool.ainvoke(args)
-                    # 将调用 `_content_text`保存到 `result`。
+                    # 把返回对象整理为模型可以阅读的文字。
                     result = _content_text(raw_result)
-                # 捕获 `Exception`，按此分支处理。
+                # 工具出现异常时仍然需要给这次请求配一条回执。
                 except Exception as exc:  # tool errors become tool results, not loop crashes
-                    # 将将变量插入模板生成文本保存到 `result`。
+                    # 保留异常类型和原因，模型才能据此调整下一步。
                     result = f"Tool error ({type(exc).__name__}): {exc}"
-                    # 将`True`保存到 `is_error`。
+                    # 在追踪记录中标明失败。
                     is_error = True
 
-        # 将等待异步结果：调用 `after_tool_call`保存到 `result`。
+        # 无论成功失败，都让扩展最后查看或调整结果。
         result = await self.extensions.after_tool_call(name, args, result, is_error)
-        # 调用 `discard`。
+        # 本次已有明确答复，从等待集合移除。
         self.state.pending_tool_calls.discard(call_id)
-        # 把元素追加到列表或事件日志。
+        # 给 Swagger 留下调用参数和最多 300 个字符的结果预览。
         self.tool_calls.append({
-            # 在当前字典中设置工具调用标识：工具调用标识。
             "tool_call_id": call_id,
-            # 在当前字典中设置名称：名称。
             "name": name,
-            # 在当前字典中设置工具参数：工具参数。
             "args": args,
-            # 在当前字典中设置`is_error`：`is_error`。
             "is_error": is_error,
-            # 在当前字典中设置`result_preview`：从结果取`:300`。
             "result_preview": result[:300],
-        # 结束当前参数列表或数据容器，回到外层表达式。
         })
-        # 等待异步结果：调用 `_emit`。
+        # 通知监听者工具已结束，多个工具可能按不同顺序完成。
         await self._emit(
-            # 文本 `tool_execution_end`。
             "tool_execution_end",
-            # 传入工具调用标识：工具调用标识。
             tool_call_id=call_id,
-            # 传入工具名称：名称。
             tool_name=name,
-            # 传入`is_error`：`is_error`。
             is_error=is_error,
-            # 传入`result_preview`：从结果取`:300`。
             result_preview=result[:300],
-        # 结束当前参数列表或数据容器，回到外层表达式。
         )
-        # 向调用方返回将工具结果关联到对应调用，交回模型。
+        # 用原请求编号关联完整结果，模型下一轮才知道这是哪次的答复。
         return ToolMessage(content=result, tool_call_id=call_id, name=name or None)
 
-    # 定义异步函数 `run`。
+    # 从这里跟一次提问，直到模型不再请求工具或用完轮数。
     async def run(self, query: str) -> dict[str, Any]:
-        # 只有满足 `self.state.is_running` 才进入此分支。
+        # 防止同一个运行器把两次提问混到一起。
         if self.state.is_running:
-            # 报告当前流程无法继续的原因。
+            # 提醒调用者先等上一轮结束。
             raise RuntimeError("Agent 正在运行，请等待当前任务结束")
-        # 将`True`保存到 `self.state.is_running`。
+        # 从这里开始占用当前运行器。
         self.state.is_running = True
-        # 将文本 ``保存到 `final_reply`。
+        # 稍后由模型最终答复或轮数上限提示填入。
         final_reply = ""
 
-        # 尝试执行下方逻辑，发生异常时转交对应处理分支。
+        # 不论成功还是异常，退出时都要解除运行标记。
         try:
-            # 等待异步结果：调用 `_emit`。
+            # 告诉扩展新任务开始了。
             await self._emit("agent_start")
-            # 将构造用户消息保存到 `user_message`。
+            # 把接口传来的问题标明为用户发言。
             user_message = HumanMessage(content=query)
-            # 将消息持久化为一条会话记录。
+            # 先写入当前分支，接下来构建上下文时才能看到它。
             self.session.append_message(user_message)
-            # 等待异步结果：调用 `_emit`。
+            # 记录用户消息开始，供扩展跟踪。
             await self._emit("message_start", role="user")
-            # 等待异步结果：调用 `_emit`。
+            # 用户问题已完整收到，所以可立刻标记结束。
             await self._emit("message_end", role="user")
 
-            # 遍历 `range(1, self.max_turns + 1)`，当前元素赋给 `turn`。
+            # 每轮问模型一次，最多执行配置允许的轮数。
             for turn in range(1, self.max_turns + 1):
-                # 将模型轮次保存到 `self.state.turn`。
+                # 保存当前轮数，结束时可以回报总轮次。
                 self.state.turn = turn
-                # 等待异步结果：调用 `_emit`。
+                # 在事件中标出本轮起点。
                 await self._emit("turn_start", turn=turn)
 
-                # Rebuild from the active session branch before every model request.
-                # 从当前会话分支重新投影消息，分支以外的历史不会进入本轮上下文。
+                # 每轮重新读当前分支，才能看到上一轮刚写入的工具结果。
                 context_messages = self.session.build_context_messages()
-                # 声明请求消息列表的类型，初始值由构造列表给出。
+                # 把角色要求放最前面，后面接摘要和可见历史。
                 request_messages: list[BaseMessage] = [
-                    # 传入正文：`self`的系统提示词。
                     SystemMessage(content=self.system_prompt),
-                    # `*context_messages`。
                     *context_messages,
-                # 结束当前参数列表或数据容器，回到外层表达式。
                 ]
-                # 让扩展加工本轮请求副本，再发送给模型。
+                # 让扩展最后补充临时说明，不把这些说明写回会话树。
                 request_messages = await self.extensions.augment_context(request_messages)
-                # 将等待异步结果：调用 `_stream_assistant`保存到 `assistant_message`。
+                # 等模型把本轮回答和工具参数都发完。
                 assistant_message = await self._stream_assistant(request_messages)
-                # 将助手原始回答或工具调用保存到当前会话分支。
+                # 必须先保存工具请求，稍后的回执才有对应的上一条记录。
                 self.session.append_message(assistant_message)
 
-                # 将`getattr(assistant_message, 'tool_calls', None) or []`保存到 `calls`。
+                # 没有工具调用时统一按空列表处理。
                 calls = getattr(assistant_message, "tool_calls", None) or []
-                # 只有满足 `not calls` 才进入此分支。
+                # 不再要求任何工具，说明模型准备直接回答问题。
                 if not calls:
-                    # 将调用 `_content_text`保存到 `final_reply`。
+                    # 拿出用户最终要看的回答。
                     final_reply = _content_text(assistant_message.content)
-                    # 等待异步结果：调用 `_emit`。
+                    # 标记这一轮没有执行工具。
                     await self._emit("turn_end", turn=turn, tool_result_count=0)
-                    # 退出最内层循环，转到循环后的逻辑。
+                    # 跳出循环，跳过下面只在耗尽轮数时运行的 else。
                     break
 
-                # Pi defaults to parallel tool execution. gather() returns results
-                # in source order even though tool_execution_end events occur on completion.
-                # 将等待异步结果：并发等待多个协程并按输入顺序收集结果保存到 `tool_results`。
+                # 同时启动本轮所有工具，gather 等全部完成，按传入顺序交回结果。
                 tool_results = await asyncio.gather(
-                    # `*(self._execute_tool(call) for call in calls)`。
                     *(self._execute_tool(call) for call in calls)
-                # 结束当前参数列表或数据容器，回到外层表达式。
                 )
-                # 遍历 `tool_results`，当前元素赋给 `tool_result`。
+                # 按原请求顺序保存，和实际完成先后可以不同。
                 for tool_result in tool_results:
-                    # 将消息持久化为一条会话记录。
+                    # 下一轮模型会从会话里读到这条回执。
                     self.session.append_message(tool_result)
 
-                # 等待异步结果：调用 `_emit`。
+                # 记录本轮收到了多少个工具结果，随后再次请求模型。
                 await self._emit(
-                    # 文本 `turn_end`。
                     "turn_end",
-                    # 传入模型轮次：模型轮次。
                     turn=turn,
-                    # 传入工具结果数量：计算元素或字符数量。
                     tool_result_count=len(tool_results),
-                # 结束当前参数列表或数据容器，回到外层表达式。
                 )
-            # 前面的条件不成立时执行此分支。
+            # Python 的 for 循环正常用完轮数且没有 break 时走这里。
             else:
-                # 将将变量插入模板生成文本保存到 `final_reply`。
+                # 明确告诉用户任务因达到上限而停下，避免把中间结果当最终回答。
                 final_reply = (
-                    # 将变量插入模板生成文本。
                     f"达到最大执行轮数 {self.max_turns}，请检查工具结果后继续提问。"
-                # 结束当前参数列表或数据容器，回到外层表达式。
                 )
 
-            # 等待异步结果：调用 `_emit`。
+            # 记录整次提问结束以及总共走了几轮。
             await self._emit("agent_end", turn=self.state.turn)
-            # 向调用方返回按下列键值组装字典。
+            # 把最终答复、本轮事件、工具轨迹和完整会话视图一起交回接口。
             return {
-                # 在当前字典中设置最终回答：`final_reply`。
                 "reply": final_reply,
-                # 在当前字典中设置事件列表：`self`的事件列表。
                 "events": self.events,
-                # 在当前字典中设置工具工具调用列表：`self`的工具工具调用列表。
                 "tool_calls": self.tool_calls,
-                # 在当前字典中设置会话：调用 `describe`。
                 "session": self.session.describe(),
-            # 结束当前参数列表或数据容器，回到外层表达式。
             }
-        # 捕获 `Exception`，按此分支处理。
+        # 运行器本身出错时仍通知扩展。
         except Exception as exc:
-            # 等待异步结果：调用 `_emit`。
+            # 在审计事件里保留异常类型和原因。
             await self._emit(
-                # 文本 `agent_error`。
                 "agent_error",
-                # 传入`error_type`：调用 `type`的`__name__`。
                 error_type=type(exc).__name__,
-                # 传入消息：转换为字符串。
                 message=str(exc),
-            # 结束当前参数列表或数据容器，回到外层表达式。
             )
-            # 把当前异常继续向上传递。
+            # 继续把原异常交给接口层转换为 HTTP 错误。
             raise
-        # 无论前面成功或失败都执行下方清理。
+        # 即使上面已经返回或抛错，这一步也会执行。
         finally:
-            # 将`False`保存到 `self.state.is_running`。
+            # 解除占用，避免运行器一直被当作忙碌。
             self.state.is_running = False

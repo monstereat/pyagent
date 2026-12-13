@@ -6,7 +6,7 @@
 
 - `langchain`：模型与工具调用的开发接口。
 - `langgraph`：状态化图工作流运行时。
-- `deepagents`：基于 LangChain 和 LangGraph 的 Agent harness。
+- `deepagents`：供 LangChain 课程中的多 Agent 示例使用。DeepAgents 学习 Demo 使用本地教学实现，底层依赖 LangChain 和 LangGraph。
 - Pi Harness Demo：用 Python 教学复现 Pi 的 Agent Loop、工具生命周期、Session Tree、Compaction、Skills 和 Extensions。说明见 app/api/pi/README.md；这是架构学习 Demo，不是官方 Pi SDK。
 - Agnes Harness Demo：用 Python 教学复现 Host/Core/Loop 边界、Tool Runtime、审批和可恢复 Workflow。说明见 app/api/agnes/README.md；这是架构学习 Demo，不是官方 AGH SDK。
 - DeepSeek Harness Demo：用 Python 教学复现 Everything is a Plugin、Cordis Context、AgentLoop、Session Event Log 和 Tool Execution Pipeline。说明见 app/api/deepseek_harness/README.md；这是架构学习 Demo，不是官方 DSH SDK。
@@ -48,7 +48,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 6660 --reload --reload-dir app
 - `GET /api/v1/database/health`：通过只读 SELECT 1 检查 RAG PostgreSQL 连接。
 - `POST /api/v1/langchain/ask`：运行 ReAct Agent。
 - `POST /api/v1/langchain/lesson/react/run`：运行 LangGraph 显式节点编排的 ReAct Agent。
-- `POST /api/v1/deepagents/run`：运行 DeepAgents 核心机制 Demo；其他示例见 app/api/deepagents/README.md。
+- `POST /api/v1/deepagents/run`：运行本地复现的规划、虚拟文件与子 Agent 委派示例。其他接口和源码阅读顺序见 [DeepAgents 学习指南](app/api/deepagents/README.md)。
 - `POST /api/v1/pi/run`：运行 Pi Agent Loop Demo，返回事件轨迹、工具调用和 Session Tree。
 - `GET /api/v1/pi/sessions/{session_id}`：查看 Pi Session Tree 和当前 active branch。
 - `POST /api/v1/pi/sessions/{session_id}/branch`：从历史 entry 切换分支。

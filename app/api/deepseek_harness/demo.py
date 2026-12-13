@@ -1,111 +1,121 @@
-# 将 HTTP 请求转给 Harness 暴露的 Agent 服务。
+# 先查 plugins 看哪些能力已经装好，再用 run 触发一次需要审批的报告写入。
 """FastAPI endpoints for the DeepSeek Harness architecture demo."""
 
-# 从 `fastapi` 导入 `APIRouter`、`HTTPException`。
+# 把本组实验挂到 FastAPI 上，接口名称会出现在 Swagger 里。
 from fastapi import APIRouter, HTTPException
-# 从 `pydantic` 导入 `BaseModel`、`Field`。
+# 用字段声明请求格式，让 FastAPI 在进入函数前检查参数。
 from pydantic import BaseModel, Field
 
-# 从 `.runtime` 导入 `get_runtime`。
+# 获取装配好的插件和服务，多个接口可以使用同一套运行环境。
 from .runtime import get_runtime
 
-# 将调用 `APIRouter`保存到 `router`。
+# 把下面的接口放进同一个 Swagger 分组，方便按实验查找。
 router = APIRouter(
-    # 传入`prefix`：文本 `/api/v1/deepseek-harness`。
     prefix="/api/v1/deepseek-harness",
-    # 传入`tags`：构造列表。
     tags=["DeepSeek Harness 学习 Demo"],
-# 结束当前参数列表或数据容器，回到外层表达式。
 )
 
 
-# 声明 `RunRequest`，为 FastAPI 校验数据并生成文档结构。
+# 开始一次新会话需要一段用户问题。
 class RunRequest(BaseModel):
-    # 声明用户问题的类型，初始值由给请求或响应字段附加默认值、说明或校验给出。
+    # 默认问题会演示读取资料和申请写入报告。
     query: str = Field(
-        # 传入缺省时使用的值：文本 `分析本周销售额下降的原因，并生成一份报告。`。
         default="分析本周销售额下降的原因，并生成一份报告。",
-        # 传入最小长度：`1`。
         min_length=1,
-        # 传入最大长度：`2000`。
         max_length=2000,
-    # 结束当前参数列表或数据容器，回到外层表达式。
     )
 
 
-# 声明 `ApprovalRequest`，为 FastAPI 校验数据并生成文档结构。
+# 对会话中尚未完成的工具调用作决定。
 class ApprovalRequest(BaseModel):
-    # 声明批准的类型。
+    # true 让工具继续，false 交回拒绝结果。
     approve: bool
+    # 默认同意当前调用一次，后续请求要重新核对编号。
+    level: str = Field(default="allowed-once")
 
 
-# 将下方处理函数登记到 FastAPI 路由。
+# 向指定会话补充一条指令。
+class SteerRequest(BaseModel):
+    # 实验时显式填写非空内容，便于在事件里找到这次追加。
+    content: str = Field(default="", min_length=1, max_length=2000)
+
+
+# 在 Swagger 里用 POST /run 进入下面的实验。
 @router.post("/run", summary="启动插件化 Agent Loop Demo")
-# 定义异步函数 `run_demo`。
+# 接口只收问题，如何推进任务由 agents 服务决定。
 async def run_demo(req: RunRequest) -> dict:
-    # 向调用方返回等待异步结果：调用 `run`。
+    # 运行到需要人审批或已有最终答复时返回。
     return await get_runtime().service("agents").run(req.query)
 
 
-# 将下方处理函数登记到 FastAPI 路由。
+# 在 Swagger 里用 POST /runs/{session_id}/approval 进入下面的实验。
 @router.post("/runs/{session_id}/approval", summary="审批一次具体的工具调用并恢复")
-# 定义异步函数 `approve_tool`。
+# 给当前等待的工具调用提交审批决定。
 async def approve_tool(
-    # 声明参数会话标识及其预期类型。
     session_id: str, req: ApprovalRequest
-# `dict`。
 ) -> dict:
-    # 尝试执行下方逻辑，发生异常时转交对应处理分支。
+    # 审批前需要找回会话并确认确实有待办。
     try:
-        # 向调用方返回等待异步结果：调用 `approve`。
+        # 把会话编号、是否同意和授权范围一起交给服务。
         return await get_runtime().service("agents").approve(
-            # 会话标识。
-            session_id, req.approve
-        # 结束当前参数列表或数据容器，回到外层表达式。
+            session_id, req.approve, req.level
         )
-    # 捕获 `FileNotFoundError`，按此分支处理。
+    # 本地找不到这段会话的历史文件。
     except FileNotFoundError as exc:
-        # 向 HTTP 客户端返回指定状态码与错误信息。
+        # 返回未找到，提醒调用者检查路径里的编号。
         raise HTTPException(status_code=404, detail="Session 不存在") from exc
-    # 捕获 `ValueError`，按此分支处理。
+    # 参数格式或当前进度不满足这一步的要求。
     except ValueError as exc:
-        # 向 HTTP 客户端返回指定状态码与错误信息。
+        # 当前状态不能执行这个动作，返回具体冲突原因。
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-# 将下方处理函数登记到 FastAPI 路由。
-@router.get("/runs/{session_id}", summary="查看 Session 事件日志和上下文投影")
-# 定义函数 `inspect_run`。
-def inspect_run(session_id: str) -> dict:
-    # 尝试执行下方逻辑，发生异常时转交对应处理分支。
+# 在 Swagger 里用 POST /runs/{session_id}/steer 进入下面的实验。
+@router.post("/runs/{session_id}/steer", summary="向运行中的 Agent 投递 steering 输入")
+# 把新要求送到原会话的输入队列。
+async def steer_tool(session_id: str, req: SteerRequest) -> dict:
+    # 旧会话可能不存在或编号不正确。
     try:
-        # 向调用方返回调用 `inspect`。
-        return get_runtime().service("agents").inspect(session_id)
-    # 捕获 `FileNotFoundError`，按此分支处理。
+        # 重新驱动循环，尚未解决的工具调用优先于新输入。
+        return await get_runtime().service("agents").steer(session_id, req.content)
+    # 本地找不到这段会话的历史文件。
     except FileNotFoundError as exc:
-        # 向 HTTP 客户端返回指定状态码与错误信息。
+        # 返回未找到，提醒调用者检查路径里的编号。
         raise HTTPException(status_code=404, detail="Session 不存在") from exc
-    # 捕获 `ValueError`，按此分支处理。
+    # 参数格式或当前进度不满足这一步的要求。
     except ValueError as exc:
-        # 向 HTTP 客户端返回指定状态码与错误信息。
+        # 当前状态不能执行这个动作，返回具体冲突原因。
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+# 在 Swagger 里用 GET /runs/{session_id} 进入下面的实验。
+@router.get("/runs/{session_id}", summary="查看 Session 事件日志和上下文投影")
+# 查看历史事件以及从中挑出的模型消息。
+def inspect_run(session_id: str) -> dict:
+    # 查记录时不需要重新启动任务。
+    try:
+        # 只读取已有内容，不向模型追加问题。
+        return get_runtime().service("agents").inspect(session_id)
+    # 本地找不到这段会话的历史文件。
+    except FileNotFoundError as exc:
+        # 返回未找到，提醒调用者检查路径里的编号。
+        raise HTTPException(status_code=404, detail="Session 不存在") from exc
+    # 参数格式或当前进度不满足这一步的要求。
+    except ValueError as exc:
+        # 请求参数有误，把原因返回给调用者核对。
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-# 将下方处理函数登记到 FastAPI 路由。
+# 在 Swagger 里用 GET /plugins 进入下面的实验。
 @router.get("/plugins", summary="查看当前装配的插件与服务")
-# 定义函数 `list_plugins`。
+# 列出本机这次实际装配成功的能力。
 def list_plugins() -> dict:
-    # 将调用 `get_runtime`的上下文保存到 `context`。
+    # 从根环境查看插件和服务注册结果。
     context = get_runtime().context
-    # 向调用方返回按下列键值组装字典。
+    # 分开展示安装者、可用服务名和支持的事件处理方式。
     return {
-        # 在当前字典中设置插件列表：上下文的`plugin_names`。
         "plugins": context.plugin_names,
-        # 在当前字典中设置`services`：上下文的`service_keys`。
         "services": context.service_keys,
-        # 在当前字典中设置`event_modes`：构造列表。
-        "event_modes": ["emit", "waterfall"],
-        # 在当前字典中设置笔记：文本 `这是 Cordis 插件与服务依赖的 Python 教学简化版。`。
+        "event_modes": ["emit", "waterfall", "parallel", "serial", "bail"],
         "note": "这是 Cordis 插件与服务依赖的 Python 教学简化版。",
-    # 结束当前参数列表或数据容器，回到外层表达式。
     }

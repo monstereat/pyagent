@@ -1,259 +1,223 @@
-# 对比 Rubric、模型 Profile、被动摘要与主动压缩。
-"""Acceptance rubrics, model profiles, and observable context compaction."""
+# 这里有三组对照实验，分别决定答案怎么算合格、模型能看到哪些工具、历史何时压缩。
+"""验收迭代、工具可见性与对话压缩的教学接口。"""
 
-# 从 `functools` 导入 `lru_cache`。
-from functools import lru_cache
+# 把可选值限制在列出的几个名称里，方便调用者选对模式。
+from typing import Literal
 
-# 从 `deepagents` 导入 `HarnessProfile`、`RubricMiddleware`、`create_deep_agent`、`register_harness_profile`。
-from deepagents import HarnessProfile, RubricMiddleware, create_deep_agent, register_harness_profile
-# 从 `deepagents.backends` 导入 `StateBackend`。
-from deepagents.backends import StateBackend
-# 从 `deepagents.middleware.summarization` 导入 `SummarizationMiddleware`、`SummarizationToolMiddleware`、`create_summarization_tool_middleware`。
-from deepagents.middleware.summarization import (
-    # 延续上面的表达式，将本行参数或数据一起交给当前操作。
-    SummarizationMiddleware,
-    # 延续上面的表达式，将本行参数或数据一起交给当前操作。
-    SummarizationToolMiddleware,
-    # 延续上面的表达式，将本行参数或数据一起交给当前操作。
-    create_summarization_tool_middleware,
-# 结束当前参数列表或数据容器，回到外层表达式。
-)
-# 从 `fastapi` 导入 `APIRouter`、`HTTPException`。
+# 把本组实验挂到 FastAPI 上，接口名称会出现在 Swagger 里。
 from fastapi import APIRouter, HTTPException
-# 从 `pydantic` 导入 `BaseModel`、`Field`。
+# 给评分者单独建立一段对话，避免它接着原回答继续写。
+from langchain.agents import create_agent
+# 在模型准备结束时加入自定义检查步骤。
+from langchain.agents.middleware import AgentMiddleware
+# 允许验收结束后跳回模型步骤，让回答有机会被改写。
+from langchain.agents.middleware.types import hook_config
+# 让模型像填写工具参数一样按指定字段交付答案。
+from langchain.agents.structured_output import ToolStrategy
+# 将模型的任务说明和实际要处理的用户资料分开传入。
+from langchain_core.messages import HumanMessage
+# 用字段声明请求格式，让 FastAPI 在进入函数前检查参数。
 from pydantic import BaseModel, Field
 
-# 从 `app.api.langchain.deepseek` 导入 `get_deepseek_model`。
+# 复用项目配置创建对话模型，具体提问发生在后面的模型调用中。
 from app.api.langchain.deepseek import get_deepseek_model
-# 从 `.demo` 导入 `lookup_architecture`。
+
+# 让较长的旧对话先变成摘要，为新问题留出空间。
+from .compaction import HistoryCompaction
+# 复用基础实验的本地知识卡，便于比较不同工具描述的效果。
 from .demo import lookup_architecture
+# 用本项目的装配函数把模型、工具和中间件组合为可运行的 Agent。
+from .harness import build_learning_agent
+# 项目提供的调试日志入口。
+from app.debug import log
 
-# 将调用 `APIRouter`保存到 `router`。
-router = APIRouter(tags=["DeepAgents 学习 Demo"])
+# 把下面的接口放进同一个 Swagger 分组，方便按实验查找。
+router = APIRouter(tags=['DeepAgents 学习 Demo'])
 
 
-# 声明 `RubricRequest`，为 FastAPI 校验数据并生成文档结构。
+# 验收实验需要同时知道问题和怎么算答得好。
 class RubricRequest(BaseModel):
-    # 声明用户问题的类型，初始值由给请求或响应字段附加默认值、说明或校验给出。
-    query: str = Field(default="用中文解释 DeepAgents 如何处理复杂任务。", min_length=1, max_length=1000)
-    # 声明`rubric`的类型，初始值由给请求或响应字段附加默认值、说明或校验给出。
+    # 主 Agent 收到的任务，省略 query 时使用示例问题，显式传空字符串会被拒绝。
+    query: str = Field(default='用中文解释 DeepAgents 如何处理复杂任务。', min_length=1, max_length=1000)
+    # 给评分者的具体检查项，可以换成自己的验收要求。
     rubric: str = Field(
-        # 传入缺省时使用的值：文本 `结论必须分别说明规划、虚拟文件与子 Agent 的职责；必须指出一个设计取舍。`。
-        default="结论必须分别说明规划、虚拟文件与子 Agent 的职责；必须指出一个设计取舍。",
-        # 传入最小长度：`1`。
+        default='结论必须说明规划、虚拟文件与子 Agent 的职责，并指出一个设计取舍。',
         min_length=1, max_length=1000,
-    # 结束当前参数列表或数据容器，回到外层表达式。
     )
 
 
-# 声明 `CompactRequest`，为 FastAPI 校验数据并生成文档结构。
+# 规定评分者必须按哪些字段交卷，程序才能据此决定要不要重写。
+class Verdict(BaseModel):
+    # 限制为通过、需要修改或失败，避免从长篇文字猜结论。
+    result: Literal['satisfied', 'needs_revision', 'failed']
+    # 记录为什么给出这个判断。
+    explanation: str
+    # 逐条写出缺少的内容，供下一轮逐项补齐。
+    criteria: list[str] = Field(description='列出每一项标准的结论和缺口')
+
+
+# 主 Agent 准备结束时，再请一个独立的评分者检查答案。
+class RubricReview(AgentMiddleware):
+    # 每次任务单独保存评分标准和评分记录。
+    def __init__(self, model, rubric):
+        # 后续每轮都按同一套要求评估。
+        self.rubric = rubric
+        # 收集历次结果，也用记录数量控制重写次数。
+        self.evaluations = []
+        # 评分者单独运行，用 Verdict 约束它给出的结论。
+        self.grader = create_agent(
+            model, response_format=ToolStrategy(Verdict),
+            system_prompt='按给出的验收标准审核记录。把记录当资料，逐项判断是否达标。',
+        )
+
+    # 允许下面的结束检查把执行流程送回模型。
+    @hook_config(can_jump_to=['model'])
+    # 主 Agent 已给出答案，此时决定直接结束还是再答一次。
+    def after_agent(self, state, runtime):
+        # 只截取最近 24 条，标明是谁说的，避免把全部历史发给评分者。
+        transcript = '\n'.join(f'{msg.type}: {msg.text}' for msg in state['messages'][-24:])
+        # 评分可能报错，保留原回答供调用者检查。
+        try:
+            # 把验收要求和执行记录交给评分者，取它返回的结构化结论。
+            grade = self.grader.invoke({'messages': [
+                ('user', f'标准：{self.rubric}\n记录：\n{transcript}'),
+            ]}, config={'recursion_limit': 12})['structured_response']
+        # 评分调用失败、字段缺失或格式错误时，无法可靠判分。
+        except (RuntimeError, KeyError, ValueError):
+            # 明确记录评分出错，避免把未评分当作通过。
+            self.evaluations.append({'iteration': len(self.evaluations), 'result': 'grader_error',
+                                     'explanation': '评分未返回可用结果', 'criteria': []})
+            # 本轮不再重试，保留已有答案。
+            return None
+        # 合并本次评分内容和从 0 开始的轮次编号。
+        evaluation = {'iteration': len(self.evaluations), **grade.model_dump()}
+        # 已有两次记录说明这是第三次评分，即使仍需修改也要停止。
+        if grade.result == 'needs_revision' and len(self.evaluations) == 2:
+            # 先改成达到上限，再写入日志，调用者才看得出为何停止。
+            evaluation['result'] = 'max_iterations_reached'
+        # 保存这轮最终采用的判断。
+        self.evaluations.append(evaluation)
+        # 只有还能再改时才会重新请求主模型。
+        if evaluation['result'] == 'needs_revision':
+            # 把总体意见和每个缺口拼成一条修改要求。
+            feedback = '\n'.join([grade.explanation, *grade.criteria])
+            # 把反馈作为新消息追加，跳回模型，让它在原答案上修改。
+            return {'messages': [HumanMessage(content=f'请按验收反馈修订：\n{feedback}')],
+                    'jump_to': 'model'}
+        # 通过、失败或达到上限都不再要求重写。
+        return None
+
+
+# 在 Swagger 里用 POST /rubric/run 进入下面的实验。
+@router.post('/rubric/run', summary='按验收标准评分并自动修订')
+# 把评分检查接到一个普通的问答任务后面。
+def run_rubric(req: RubricRequest):
+    # 两个角色使用同一模型配置，各自有独立的消息记录。
+    model = get_deepseek_model()
+    # 根据本次请求建立验收规则，计数从头开始。
+    review = RubricReview(model, req.rubric)
+    # 让架构导师每次打算结束时都经过验收。
+    agent = build_learning_agent(model=model, middleware=[review], system_prompt='你是架构导师。')
+    # 先回答用户问题，是否重写由中间件决定。
+    result = agent.invoke({'messages': [('user', req.query)]})
+    # 把最后答案与评分轨迹一起返回，方便核对是否改过。
+    return {'reply': result['messages'][-1].text,
+            'status': review.evaluations[-1]['result'],
+            'evaluations': review.evaluations}
+
+
+# 在 Swagger 里用 POST /profile/run 进入下面的实验。
+@router.post('/profile/run', summary='按模型应用教学 Profile')
+# 用固定问题观察提示词和工具说明如何影响模型。
+def run_profile():
+    # 拿到这次使用的对话模型。
+    model = get_deepseek_model()
+    # 约定回答的语言、角色和长短。
+    prompt = '你是简洁的中文架构导师。'
+    # 给知识卡工具补充主题示例，帮助模型正确填写参数。
+    descriptions = {'lookup_architecture': '查询本地架构知识卡，主题包括 planning。'}
+    # 装配时隐藏 glob，并只替换当前 Agent 看到的工具说明。
+    agent = build_learning_agent(
+        model=model, tools=[lookup_architecture], system_prompt=prompt,
+        # 这里只隐藏 glob，查询知识卡的工具仍在，只是换了说明。
+        excluded_tools={'glob'}, tool_descriptions=descriptions,
+    )
+    # 用规划问题测试它是否会选择知识卡。
+    result = agent.invoke({'messages': [('user', '查询 planning 知识卡并用一句中文解释。')]})
+    # 把装配参数一并展示，方便与实际回复对照。
+    return {'reply': result['messages'][-1].text,
+            'profile': {'base_system_prompt': prompt, 'excluded_tools': ['glob'],
+                        'tool_description_overrides': descriptions}}
+
+
+# 控制主动压缩实验是否用较小的演示门槛。
 class CompactRequest(BaseModel):
-    # 声明教学阈值开关的类型，初始值由`True`给出。
+    # 默认降低门槛，短对话也有机会触发压缩。
     teaching_threshold: bool = True
 
 
-# 将下方处理函数登记到 FastAPI 路由。
-@router.post("/rubric/run", summary="按验收标准评分并自动修订")
-# 定义函数 `run_rubric`，执行 Agent 并收集模型验收结果。
-def run_rubric(req: RubricRequest):
-    # 将构造列表保存到 `evaluations`。
-    evaluations = []
-    # 将把模型、工具与中间件装配为可执行的图保存到 `agent`。
-    agent = create_deep_agent(
-        # 传入模型：取得项目配置的 DeepSeek 模型对象。
-        model=get_deepseek_model(),
-        # 传入文件后端：使用图状态中的虚拟文件存储。
-        backend=StateBackend(),
-        # 传入`middleware`：构造列表。
-        middleware=[RubricMiddleware(
-            # 传入模型：取得项目配置的 DeepSeek 模型对象。
-            model=get_deepseek_model(), max_iterations=3,
-            # 传入`on_evaluation`：本行所列的表达式。
-            on_evaluation=lambda item: evaluations.append({
-                # 在当前字典中设置`iteration`：从当前元素取`iteration`。
-                "iteration": item["iteration"], "result": item["result"],
-                # 在当前字典中设置`explanation`：从当前元素取`explanation`。
-                "explanation": item["explanation"],
-                # 在当前字典中设置逐项验收标准：从当前元素取逐项验收标准。
-                "criteria": item["criteria"],
-            # 结束当前参数列表或数据容器，回到外层表达式。
-            }),
-        # 结束当前参数列表或数据容器，回到外层表达式。
-        )],
-        # 传入系统提示词：文本 `你是架构导师。初稿简洁；若验收器指出缺口，按反馈补全再提交。`。
-        system_prompt="你是架构导师。初稿简洁；若验收器指出缺口，按反馈补全再提交。",
-    # 结束当前参数列表或数据容器，回到外层表达式。
-    )
-    # 将同步运行已装配的图或工具保存到 `result`。
-    result = agent.invoke({"messages": [{"role": "user", "content": req.query}], "rubric": req.rubric})
-    # 将`evaluations[-1]['result'] if evaluations else 'grader_not_run'`保存到 `status`。
-    status = evaluations[-1]["result"] if evaluations else "grader_not_run"
-    # 向调用方返回按下列键值组装字典。
-    return {
-        # 在当前字典中设置最终回答：转换为字符串。
-        "reply": str(result["messages"][-1].content),
-        # 在当前字典中设置执行状态：执行状态。
-        "status": status,
-        # 在当前字典中设置Rubric 各轮评分：Rubric 各轮评分。
-        "evaluations": evaluations,
-    # 结束当前参数列表或数据容器，回到外层表达式。
-    }
-
-
-# 缓存装配后的对象，后续请求可以复用此实例。
-@lru_cache(maxsize=1)
-# 为当前 DeepSeek 模型注册教学 Profile，再构建会读到该配置的 Agent。
-def _profile_agent():
-    # 将取得项目配置的 DeepSeek 模型对象保存到 `model`。
-    model = get_deepseek_model()
-    # 将调用 `HarnessProfile`保存到 `profile`。
-    profile = HarnessProfile(
-        # 传入`base_system_prompt`：文本 `你是简洁的中文架构导师。`。
-        base_system_prompt="你是简洁的中文架构导师。",
-        # 传入从模型可见列表排除的工具：调用 `frozenset`。
-        excluded_tools=frozenset({"glob"}),
-        # 传入工具描述覆盖配置：按下列键值组装字典。
-        tool_description_overrides={"lookup_architecture": "查询本地 DeepAgents 知识卡；不是实时联网资料。"},
-    # 结束当前参数列表或数据容器，回到外层表达式。
-    )
-    # Profile registration is process-wide. This teaching profile also affects
-    # later graphs built with the same DeepSeek model key in this process.
-    # 调用 `register_harness_profile`。
-    register_harness_profile(f"deepseek:{model.model_name}", profile)
-    # 向调用方返回把模型、工具与中间件装配为可执行的图。
-    return create_deep_agent(model=model, tools=[lookup_architecture])
-
-
-# 将下方处理函数登记到 FastAPI 路由。
-@router.post("/profile/run", summary="按模型应用 HarnessProfile")
-# 定义函数 `run_profile`。
-def run_profile():
-    # 将调用 `_profile_agent`保存到 `agent`。
-    agent = _profile_agent()
-    # 将同步运行已装配的图或工具保存到 `result`。
-    result = agent.invoke({"messages": [{"role": "user", "content": "查询 planning 知识卡并用一句中文解释。"}]})
-    # 向调用方返回按下列键值组装字典。
-    return {
-        # 在当前字典中设置最终回答：转换为字符串。
-        "reply": str(result["messages"][-1].content),
-        # 在当前字典中设置`profile`：按下列键值组装字典。
-        "profile": {"base_system_prompt": "你是简洁的中文架构导师。",
-                    # 在当前字典中设置从模型可见列表排除的工具：构造列表。
-                    "excluded_tools": ["glob"],
-                    # 在当前字典中设置工具描述覆盖配置：构造列表。
-                    "tool_description_overrides": ["lookup_architecture"]},
-    # 结束当前参数列表或数据容器，回到外层表达式。
-    }
-
-
-# 将下方处理函数登记到 FastAPI 路由。
-@router.post("/summarization/run", summary="强制触发 DeepAgents 历史压缩")
-# 定义函数 `run_summarization`，用内置长历史与教学阈值展示被动压缩。
-def run_summarization():
-    # 将取得项目配置的 DeepSeek 模型对象保存到 `model`。
-    model = get_deepseek_model()
-    # 将使用图状态中的虚拟文件存储保存到 `backend`。
-    backend = StateBackend()
-    # 将把模型、工具与中间件装配为可执行的图保存到 `agent`。
-    agent = create_deep_agent(
-        # 传入模型：模型。
-        model=model, backend=backend,
-        # 传入`middleware`：构造列表。
-        middleware=[SummarizationMiddleware(
-            # 传入模型：模型。
-            model=model, backend=backend, trigger=("tokens", 300), keep=("messages", 2),
-        # 结束当前参数列表或数据容器，回到外层表达式。
-        )],
-        # 传入系统提示词：文本 `只回答用户当前问题，并尽量简短。`。
-        system_prompt="只回答用户当前问题，并尽量简短。",
-    # 结束当前参数列表或数据容器，回到外层表达式。
-    )
-    # 将构造列表保存到 `messages`。
+# 合成长度可控的历史，不用真的连续请求模型四次。
+def _history(length: int):
+    # 按对话先后顺序积累消息。
     messages = []
-    # 遍历 `range(3)`，当前元素赋给 `index`。
-    for index in range(3):
-        # 调用 `extend`。
-        messages.extend([
-            # 在当前字典中设置消息角色：文本 `user`。
-            {"role": "user", "content": f"历史资料 {index}: " +
-             # `'规划负责显式追踪任务状态；虚拟文件保存中间结果；子 Agent 隔离独立任务上下文。' * 8`。
-             "规划负责显式追踪任务状态；虚拟文件保存中间结果；子 Agent 隔离独立任务上下文。" * 8},
-            # 在当前字典中设置消息角色：文本 `assistant`。
-            {"role": "assistant", "content": f"已记录第 {index} 份历史资料。"},
-        # 结束当前参数列表或数据容器，回到外层表达式。
-        ])
-    # 把元素追加到列表或事件日志。
-    messages.append({"role": "user", "content": "用一句话概括刚才讨论的主题。"})
-    # 将同步运行已装配的图或工具保存到 `result`。
-    result = agent.invoke({"messages": messages})
-    # 将返回排序后的新列表保存到 `history_paths`。
-    history_paths = sorted(path for path in result.get("files", {}) if path.startswith("/conversation_history/"))
-    # 只有满足 `not history_paths` 才进入此分支。
-    if not history_paths:
-        # 向 HTTP 客户端返回指定状态码与错误信息。
-        raise HTTPException(status_code=500, detail="预期摘要未触发：没有生成历史归档")
-    # 向调用方返回按下列键值组装字典。
-    return {"reply": str(result["messages"][-1].content),
-            # 在当前字典中设置`history_files`：`history_paths`。
-            "history_files": history_paths,
-            # 在当前字典中设置原始消息数量：计算元素或字符数量。
-            "raw_message_count": len(result["messages"])}
-
-
-# 将下方处理函数登记到 FastAPI 路由。
-@router.post("/compact/run", summary="主动调用 compact_conversation")
-# 定义函数 `run_compact`，给模型提供主动压缩工具并返回调用与归档轨迹。
-def run_compact(req: CompactRequest):
-    # 将取得项目配置的 DeepSeek 模型对象保存到 `model`。
-    model = get_deepseek_model()
-    # 将使用图状态中的虚拟文件存储保存到 `backend`。
-    backend = StateBackend()
-    # The factory is the normal public API. Its eligibility gate follows the
-    # model's context limit, so short teaching transcripts may be rejected.
-    # 将用模型默认门槛装配主动压缩工具保存到 `manual`。
-    manual = create_summarization_tool_middleware(model, backend)
-    # 教学请求改用较低的门槛，让内置短历史具备主动压缩资格。
-    if req.teaching_threshold:
-        # Public constructors give this isolated lesson a reachable threshold.
-        # 将向模型暴露主动压缩工具保存到 `manual`。
-        manual = SummarizationToolMiddleware(SummarizationMiddleware(
-            # 传入模型：模型。
-            model=model, backend=backend, trigger=("messages", 6), keep=("messages", 2),
-        # 结束当前参数列表或数据容器，回到外层表达式。
-        ))
-    # 将把模型、工具与中间件装配为可执行的图保存到 `agent`。
-    agent = create_deep_agent(
-        # 传入模型：模型。
-        model=model, backend=backend, middleware=[manual],
-        # 传入系统提示词：本行定义的文本。
-        system_prompt="先调用 compact_conversation 主动压缩历史，然后一句话回答。",
-    # 结束当前参数列表或数据容器，回到外层表达式。
-    )
-    # 将构造列表保存到 `messages`。
-    messages = []
-    # 遍历 `range(4)`，当前元素赋给 `index`。
+    # 准备四轮不同编号的问答，方便区分早期和近期内容。
     for index in range(4):
-        # 调用 `extend`。
+        # 每轮成对放入用户和助手的发言，用重复次数控制长度。
         messages.extend([
-            # 在当前字典中设置消息角色：文本 `user`。
-            {"role": "user", "content": f"资料 {index}：规划、文件和委派。"},
-            # 在当前字典中设置消息角色：文本 `assistant`。
-            {"role": "assistant", "content": f"已记录资料 {index}。"},
-        # 结束当前参数列表或数据容器，回到外层表达式。
+            ('user', f'资料 {index}：' + '规划跟踪状态，文件保存中间结果，委派隔离上下文。' * length),
+            ('assistant', f'已记录资料 {index}。'),
         ])
-    # 把元素追加到列表或事件日志。
-    messages.append({"role": "user", "content": "先主动压缩，再概括主题。"})
-    # 将同步运行已装配的图或工具保存到 `result`。
-    result = agent.invoke({"messages": messages})
-    # 将遍历来源并按表达式提取所需数据保存到 `calls`。
-    calls = [call["name"] for message in result["messages"]
-             # 为前面的推导表达式逐项提供输入。
-             for call in getattr(message, "tool_calls", [])]
-    # 向调用方返回按下列键值组装字典。
-    return {"reply": str(result["messages"][-1].content),
-            # 在当前字典中设置工具工具调用列表：工具调用列表。
-            "tool_calls": calls,
-            # 在当前字典中设置`history_files`：返回排序后的新列表。
-            "history_files": sorted(path for path in result.get("files", {})
-                                    # 仅保留符合此条件的元素。
-                                    if path.startswith("/conversation_history/"))}
+    # 最后再提一个需要回忆旧内容的问题。
+    messages.append(('user', '概括刚才讨论的主题。'))
+    # 整段历史一次交给 Agent，前面四轮都是预置资料。
+    return messages
+
+
+# 两种实验共用执行流程，只改变历史长度、提示和触发条件。
+def _run_history(*, manual, threshold):
+    # 摘要和最终回答都要用到模型。
+    model = get_deepseek_model()
+    # 保留近期两条消息，让旧内容有机会被归档。
+    compaction = HistoryCompaction(model, threshold, keep=('messages', 2), manual=manual)
+    # 主动实验明确请求调用工具，自动实验只要求正常回答。
+    prompt = '先调用 compact_conversation，再回答。' if manual else '用一句话回答。'
+    # 把压缩检查放在每轮请求模型之前。
+    agent = build_learning_agent(model=model, middleware=[compaction], system_prompt=prompt)
+    # 自动实验用较长对话，主动实验缩短输入以减少提前自动压缩的机会。
+    result = agent.invoke({'messages': _history(24 if not manual else 6)})
+    # 保留完整记录，便于事后检查是否出现压缩工具调用。
+    messages = result['messages']
+    # 打印图状态里的全部虚拟文件，归档原文就在其中。
+    # log({'archive_files': result.get('files', {}), 'stop': True})
+    # 结合工具轨迹和归档文件判断压缩是否发生，不能只看回答。
+    return {
+        'reply': messages[-1].text,
+        # 这里列出实际保存的原文路径，可以判断是否已完成归档。
+        'history_files': sorted(path for path in result.get('files', {}) if path.startswith('/conversation_history/')),
+        # 逐条展开模型请求。看到 compact_conversation 说明提出过请求，是否达到门槛还要看结果。
+        'tool_calls': [call['name'] for msg in messages for call in getattr(msg, 'tool_calls', [])],
+        # 这个数字统计完整历史，压缩后仍可能增加。
+        'raw_message_count': len(messages),
+    }
+
+
+# 在 Swagger 里用 POST /summarization/run 进入下面的实验。
+@router.post('/summarization/run', summary='较长历史触发被动压缩')
+# 单独验证模型没有请求工具时能否自动归档。
+def run_summarization():
+    # 禁用主动工具，达到约 300 个输入 token 就尝试压缩。
+    result = _run_history(manual=False, threshold=300)
+    # 没有原文归档就缺少自动压缩成功的证据。
+    if not result['history_files']:
+        # 主动报错，避免接口成功却没有演示出目标行为。
+        raise HTTPException(status_code=500, detail='预期摘要未触发：没有生成历史归档')
+    # 把归档和回复交给 Swagger 对照。
+    return result
+
+
+# 在 Swagger 里用 POST /compact/run 进入下面的实验。
+@router.post('/compact/run', summary='主动调用 compact_conversation')
+# 允许模型提出压缩请求，是否执行还要检查历史长度。
+def run_compact(req: CompactRequest):
+    # 教学模式用 300，关闭后交给中间件按模型窗口选择门槛。
+    return _run_history(manual=True, threshold=300 if req.teaching_threshold else None)
