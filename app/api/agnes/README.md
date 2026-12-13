@@ -24,7 +24,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 6660 --reload --reload-dir app
 
 **第一遍跑 1 → 2 → 3 → 2 即可。** 后两个接口属于异常分支。想亲眼看一次保护机制，可以在第 3 步前先试第 4 步，预期返回 409。
 
-## 1. POST /run · 找到工作流停下的位置
+## 1. POST /run · 写一份销售报告，哪些步骤由程序决定，哪步交给 AI？
 
 ```json
 {
@@ -49,7 +49,7 @@ index 0  取证据 → 1  起草 → 2  准备发布，等待审批
                             └─ 写入成功 → 3  提请结束 → Core 验收
 ```
 
-## 2. GET /runs/{run_id} · 分清进度和过程
+## 2. GET /runs/{run_id} · 服务重新打开后，怎么知道报告写到哪一步了？
 
 填 R，无请求体。`state.index` 为 2 表示下一步是处理发布。此时前两步已经做完，草稿可直接从检查点取回。
 
@@ -57,7 +57,7 @@ index 0  取证据 → 1  起草 → 2  准备发布，等待审批
 
 **跟源码。** [store.py](store.py) 的 `RunStore.get_run` 按顺序读取事件，取最后一条带 `payload.state` 的记录作为当前进度。Checkpoint 就是这份能接着执行的快照，事件日志还保留了到达这里的过程。SQLite 文件位于 `.tmp/agnes-demo/runtime.sqlite3`。
 
-## 3. POST /runs/{run_id}/approve · 批准后会自动继续
+## 3. POST /runs/{run_id}/approve · 点同意后，程序怎么确保写的是刚才那份草稿？
 
 确认草稿内容和发布调用后，填 R，选择一次授权。
 
@@ -82,7 +82,7 @@ index 0  取证据 → 1  起草 → 2  准备发布，等待审批
 
 回到 `AgnesCore.advance`，Loop 返回 `turn-ended` 后，`default_verifier` 还会检查 `data.published` 是否有值，才决定 `completed` 或 `blocked`。这个检查不会重新打开文件。
 
-## 4. POST /runs/{run_id}/resume · 恢复能继续的阶段
+## 4. POST /runs/{run_id}/resume · 写草稿时出错了，怎么从这一步继续？
 
 填 R，无请求体。先 GET 确认顶层 `status`。不要对仍在执行中的任务并发点恢复。
 
@@ -95,7 +95,7 @@ index 0  取证据 → 1  起草 → 2  准备发布，等待审批
 
 HTTP 200 也可能带 `status: failed`。若启动时就返回 503 且没有 R，先检查服务配置，解决后重新发起任务。路径中的 R 找不到时返回 404。
 
-## 5. POST /runs/{run_id}/reconcile · 确认已经发生的事实
+## 5. POST /runs/{run_id}/reconcile · 文件可能已经写好了，程序报错后还要再写一次吗？
 
 只在 `waiting_reconciliation` 且发布调用出现 `effect_unknown` 时使用。正常成功路径不会经过这里，Swagger 也没有模拟故障的开关。可以在已完成的 Run 上检查 409，无需破坏文件来制造故障。
 

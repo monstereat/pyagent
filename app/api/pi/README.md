@@ -21,7 +21,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 6660 --reload --reload-dir app
 | 3 | `POST /sessions/{session_id}/compact` | 旧记录还在，模型为什么可以少读？ |
 | 4 | `POST /sessions/{session_id}/branch` | 回到过去后，什么时候才长出新分支？ |
 
-## 1. POST /run · 先追一次工具调用
+## 1. POST /run · AI 要查资料时，程序怎样查完再让它回答？
 
 ```json
 {
@@ -45,7 +45,9 @@ assistant   根据结果回答，或提出下一次调用
 
 **跟源码。** [demo.py](demo.py) 的 `run_demo` 装配资源。[runtime.py](runtime.py) 的 `PiAgentRuntime.run` 每轮重建上下文，执行工具后把 `ToolMessage` 写回 Session，下一轮模型才有结果可读。没有工具调用时结束。
 
-## 2. 再调 POST /run，然后 GET /sessions/{session_id}
+## 2. GET /sessions/{session_id} · 同一段对话有多个版本，下一轮会沿哪条聊？
+
+先再调一次 `POST /run`，让同一段对话里有第二次提问。
 
 把下面的占位文字换成 S。省略 `session_id` 会新开会话，后面就没有两轮可压缩。
 
@@ -68,7 +70,7 @@ assistant   根据结果回答，或提出下一次调用
 
 正文里的箭头可以拿来对照 `PiAgentRuntime.run`。例如 `append tool results` 对应 `self.session.append_message(tool_result)`。正是这一步让下一轮模型读到查询结果。末尾的限制说明提醒模型区分这个教学项目和上游能力，提到的排队机制并未全部在本地实现。
 
-## 3. POST /sessions/{session_id}/compact · 比较存储和输入
+## 3. POST /sessions/{session_id}/compact · 怎样把旧对话缩成摘要，又保留最后一轮原话？
 
 填 S，无请求体。当前分支至少要有两条用户消息，只有一条时返回 409。一次提问里连续调用多个工具也只算一条用户消息。
 
@@ -76,7 +78,7 @@ assistant   根据结果回答，或提出下一次调用
 
 **跟源码。** 在 [session.py](session.py) 对照 `get_branch → get_active_entries → build_context_messages`。分支展示保留原记录，后续模型请求使用摘要加保留段。Swagger 没有单独返回完整模型输入，想看实际消息可在 [runtime.py](runtime.py) 调用 `_stream_assistant` 前查看 `request_messages`。
 
-## 4. POST /sessions/{session_id}/branch · 从 A 改走另一条路
+## 4. POST /sessions/{session_id}/branch · 回到上一条回答重新问，原来的对话会丢吗？
 
 路径填 S，请求体填第一轮的 A。不要填工具调用 ID，也不要选还在等工具结果的 assistant 消息。
 

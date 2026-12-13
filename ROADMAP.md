@@ -6,6 +6,7 @@ FastAPI、AI 框架与 RAG PostgreSQL 接入，以及主流 Agent Harness 架构
 
 ## 已完成
 
+- 2026-12-13 16:12 DeepAgents 学习 Demo 增加销售周报、分角色文件权限、异步任务管理和缓存对照实验，Swagger 操作步骤见模块 README。
 - 项目目录与开发约定已记录在 `CLAUDE.md`。
 - FastAPI 应用入口、`/api/v1/health` 路由和 Swagger UI 文档入口已搭建。
 - `/api/v1/main` 示例路由已添加。
@@ -38,6 +39,7 @@ FastAPI、AI 框架与 RAG PostgreSQL 接入，以及主流 Agent Harness 架构
 
 ## 最近验证
 
+- 2026-12-13 16:12 DeepAgents 模块编译、导入及 8 组离线测试通过。OpenAPI 中 23 个操作均可在模块 README 找到，审批恢复、搜索过滤、周报修订、后台任务和缓存已测。远端使用替身，未请求真实模型或已部署图。
 - 2026-12-12 15:47：Agnes 与 DSH 两个 Demo 的源码审查缺口补齐通过离线验证。Agnes：`compileall` + 模型替身完整流程（start→waiting_approval→approve→completed）、缺 seam 抛 SeamMissingError、reconcile 两条路径（happened=True→completed / False→cancelled）、账本篡改触发 LedgerIntegrityError、verifier 阻断空报告。DSH：`compileall` + FakeLLM 完整流程、`restrict` 作用域、事件多模式（parallel/serial/waterfall）、输出契约 value/content、`agent/request-error` 重试恢复。均未发真实 DeepSeek 请求。
 - 2026-12-12 15:39：按 DeepAgents 0.7.44 源码核对本地教学实现。脚本模型通过文件分页、覆盖与检索、子 Agent 共享文件回写、自动和主动压缩、历史工具调用修补及审批恢复。编译和 diff 检查通过，未调用真实模型。
 - 2026-12-12 15:25：DeepAgents 学习模块改用本地装配和中间件。禁止导入官方 SDK 后模块仍可加载，OpenAPI 保留 12 个路由。脚本模型通过核心工具链、两种压缩、Rubric 修订、子图回写、审批通过与拒绝、共享 Store、Profile 与模拟远端提交。未调用真实模型或已部署图。

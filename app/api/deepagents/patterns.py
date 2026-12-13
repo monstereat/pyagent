@@ -56,9 +56,18 @@ class StoreRequest(BaseModel):
     thread_id: str | None = None
 
 
-# 在 Swagger 里用 POST /store/run 进入下面的实验。
-@router.post("/store/run", summary="StoreBackend 跨会话文件")
-# 每次都带着自己的线程编号访问同一个文件分区。
+@router.post(
+    "/store/run",
+    summary="换一段新对话，AI 怎么读到之前的笔记？",
+    description=(
+        "用会话 A 保存一个暗号，再让会话 B 只凭文件名找回它。\n\n"
+        "两次请求用不同的 `thread_id`。第二次别把暗号写进问题，看 `reply` 能否准确说出它。\n\n"
+        "源码入口 `backends.py → StoreBackend`。"
+    ),
+)
+# 学习怎样让两个互不相干的会话共用一份笔记。
+# 比如 A 写下暗号，B 只知道文件名。StoreBackend 用共享分区和路径找文件，查找时不用 A 的编号。
+# 对照 _store_backend 和 STORE。这里共用的是进程内存，重启服务后笔记就没了。
 def run_store(req: StoreRequest):
     # 没传编号时创建新的，方便验证跨会话读取。
     thread_id = req.thread_id or str(uuid4())
@@ -108,12 +117,21 @@ def build_state_agent():
     )
 
 
-# 在 Swagger 里用 POST /state/run 进入下面的实验。
-@router.post("/state/run", summary="编译子 Agent 回写自定义图状态")
-# 验证子任务有没有真的更新父任务的数据。
+@router.post(
+    "/state/run",
+    summary="子任务做完后，主程序怎么直接拿到研究结果？",
+    description=(
+        "假设页面要单独展示研究结论，怎样才能不用从 AI 的回答里截取文字？\n\n"
+        "对照 `reply` 和 `research_note`。后者是子任务写的固定示例，没调用第二个模型。若为 `null`，就没有拿到这个字段。\n\n"
+        "源码入口 `patterns.py → _research`。"
+    ),
+)
+# 学习怎样让子任务把结果直接交给程序。比如页面想单独显示研究结论，就不用从 AI 的回答里截取。
+# 主模型选中研究助手后，_research 会交出两份内容。messages 给主模型读，research_note 给程序取。
+# 看 harness.py 的 project 如何把新字段带回来。研究结论在示例中写好了，子任务不会再调一次模型。
 def run_state():
-    # 让主模型决定调用研究子任务。
+    # 这条用户消息只是提出要求。主模型要调用 task 并选中 state-researcher，研究函数才会运行。
     result = build_state_agent().invoke({"messages": [{"role": "user", "content": "委派研究任务。"}]})
-    # 对照回复和 research_note，区分口头回答和实际回写。
+    # reply 是主模型的总结。页面想单独展示研究结论时，直接读取 research_note。
     return {"reply": str(result["messages"][-1].content),
             "research_note": result.get("research_note")}

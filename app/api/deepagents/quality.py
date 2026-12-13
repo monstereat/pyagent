@@ -108,9 +108,18 @@ class RubricReview(AgentMiddleware):
         return None
 
 
-# 在 Swagger 里用 POST /rubric/run 进入下面的实验。
-@router.post('/rubric/run', summary='按验收标准评分并自动修订')
-# 把评分检查接到一个普通的问答任务后面。
+@router.post(
+    "/rubric/run",
+    summary="AI 漏答了一项，谁来发现并让它重写？",
+    description=(
+        "比如要求讲规划、文件和分工，第一版漏了文件，程序怎么让它补上？\n\n"
+        "按顺序看 `evaluations` 里的 `result` 和 `criteria`。`needs_revision` 表示要求再改，`max_iterations_reached` 表示次数用完仍未通过。\n\n"
+        "源码入口 `quality.py → RubricReview.after_agent`。"
+    ),
+)
+# 学习怎么让 AI 发现自己漏答了问题，并把缺少的部分补上。
+# 比如你要求举例，第一版只讲了概念。RubricReview.after_agent 会用同一个模型另开一次检查。
+# 检查者指出缺少例子，程序把意见当作新消息送回去。最多检查 3 次，所以有答案也可能没通过。
 def run_rubric(req: RubricRequest):
     # 两个角色使用同一模型配置，各自有独立的消息记录。
     model = get_deepseek_model()
@@ -126,9 +135,18 @@ def run_rubric(req: RubricRequest):
             'evaluations': review.evaluations}
 
 
-# 在 Swagger 里用 POST /profile/run 进入下面的实验。
-@router.post('/profile/run', summary='按模型应用教学 Profile')
-# 用固定问题观察提示词和工具说明如何影响模型。
+@router.post(
+    "/profile/run",
+    summary="同一个模型，怎么让它只看到指定的工具？",
+    description=(
+        "理解同一个 AI 在不同应用里为什么能做的事情不同。\n\n"
+        "看 `profile` 里的 `excluded_tools` 和 `tool_description_overrides`。这里只返回配置和回复，要确认工具如何被过滤，去看 `visible` 的生成过程。\n\n"
+        "源码入口 `harness.py → build_learning_agent`。"
+    ),
+)
+# 学习如何让同一个模型在不同任务里看到不同的工具。
+# 比如允许查知识卡，却不想让模型按文件名搜索。程序会从工具清单中去掉 glob，再改写知识卡的说明。
+# 看 harness.py 中的 visible。删掉一个可选工具和在提示词里说“别用它”有什么区别？
 def run_profile():
     # 拿到这次使用的对话模型。
     model = get_deepseek_model()
@@ -187,8 +205,6 @@ def _run_history(*, manual, threshold):
     result = agent.invoke({'messages': _history(24 if not manual else 6)})
     # 保留完整记录，便于事后检查是否出现压缩工具调用。
     messages = result['messages']
-    # 打印图状态里的全部虚拟文件，归档原文就在其中。
-    # log({'archive_files': result.get('files', {}), 'stop': True})
     # 结合工具轨迹和归档文件判断压缩是否发生，不能只看回答。
     return {
         'reply': messages[-1].text,
@@ -201,9 +217,18 @@ def _run_history(*, manual, threshold):
     }
 
 
-# 在 Swagger 里用 POST /summarization/run 进入下面的实验。
-@router.post('/summarization/run', summary='较长历史触发被动压缩')
-# 单独验证模型没有请求工具时能否自动归档。
+@router.post(
+    "/summarization/run",
+    summary="聊天太长时，程序怎么自动给模型腾出空间？",
+    description=(
+        "看看为什么模型少读了很多字，原来的聊天记录却还在。\n\n"
+        "看 `history_files` 是否有归档。`raw_message_count` 统计原始消息，所以压缩后这个数也可能增加。\n\n"
+        "源码入口 `compaction.py → before_model`。"
+    ),
+)
+# 学习程序如何自动缩短下一次发给模型的对话，同时保留原文。
+# 例如 9 条消息里只留最近 2 条，前 7 条就可以用一段摘要代替，原文另存到虚拟文件。
+# 沿 compaction.py 的 before_model → _compact → wrap_model_call 看检查、归档和发送三个步骤。
 def run_summarization():
     # 禁用主动工具，达到约 300 个输入 token 就尝试压缩。
     result = _run_history(manual=False, threshold=300)
@@ -215,9 +240,18 @@ def run_summarization():
     return result
 
 
-# 在 Swagger 里用 POST /compact/run 进入下面的实验。
-@router.post('/compact/run', summary='主动调用 compact_conversation')
-# 允许模型提出压缩请求，是否执行还要检查历史长度。
+@router.post(
+    "/compact/run",
+    summary="AI 能不能自己提出整理聊天记录？",
+    description=(
+        "试着让模型提前整理历史。它提出请求后，程序还会判断现在是否太早。\n\n"
+        "`tool_calls` 说明模型提过什么要求，`history_files` 说明有没有归档。自动检查也会运行，不能只凭归档判断是谁触发的。\n\n"
+        "源码入口 `compaction.py → compact_conversation`。"
+    ),
+)
+# 学习模型主动要求压缩和程序自动压缩有什么区别。
+# 这里多给模型一个工具。比如自动门槛是 300 个 token，模型读到 150 个就可以请求提前整理。
+# 看 compaction.py 的 compact_conversation。即使模型开口了，没有合适的旧消息时程序也会拒绝。
 def run_compact(req: CompactRequest):
     # 教学模式用 300，关闭后交给中间件按模型窗口选择门槛。
     return _run_history(manual=True, threshold=300 if req.teaching_threshold else None)

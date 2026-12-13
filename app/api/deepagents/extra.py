@@ -1,13 +1,8 @@
 # 比较三种执行位置。容器和本机返回命令结果，远程任务先返回查询编号。
 """Isolated command execution and deployed asynchronous subagent examples."""
 
-# 从运行环境读取已部署的远程图地址和编号。
-import os
 # 运行 Docker 客户端或本机固定命令，并收集执行输出。
 import subprocess
-
-# 通过 LangGraph 客户端提交远程任务。
-from langgraph_sdk import get_client
 
 # 复用项目配置创建对话模型，具体提问发生在后面的模型调用中。
 from app.api.langchain.deepseek import get_deepseek_model
@@ -61,17 +56,35 @@ class ExecuteRequest(BaseModel):
     command: str = Field(default="printf 'sandbox-ok\\n'", min_length=1, max_length=500)
 
 
-# 在 Swagger 里用 POST /sandbox/run 进入下面的实验。
-@router.post("/sandbox/run", summary="Docker 隔离执行工具")
-# 跳过模型，直接验证沙箱工具。
+@router.post(
+    "/sandbox/run",
+    summary="怎样让命令只在临时 Docker 容器里运行？",
+    description=(
+        "和本机执行对照，弄清命令能访问什么、跑完后还留下什么。\n\n"
+        "先准备本地 `postgres:16-alpine` 镜像。看 `result` 里的 `exit_code` 和输出，隔离条件要对照 `docker run` 参数。\n\n"
+        "源码入口 `extra.py → sandbox_execute`。"
+    ),
+)
+# 学习怎样把命令放进临时容器，限制它能接触的文件和网络。
+# 沿 sandbox_execute 看 Docker 参数。容器不挂载项目目录，关闭网络，运行结束后自动移除。
+# 程序只取回退出码和输出。命令运行成功，也不会把容器里的文件自动带回项目。
 def run_sandbox(req: ExecuteRequest):
     # 用工具约定的参数名调用，和模型选中它时走同一条路径。
     return {"result": sandbox_execute.invoke({"command": req.command})}
 
 
-# 在 Swagger 里用 POST /local-execute/run 进入下面的实验。
-@router.post("/local-execute/run", summary="本地固定命令（宿主机，无沙箱）")
-# 对照实验直接在宿主机运行，只允许代码中预设的命令。
+@router.post(
+    "/local-execute/run",
+    summary="程序直接在你的电脑上运行命令，会发生什么？",
+    description=(
+        "先看最简单的一次命令执行，再和容器里的执行方式比较。\n\n"
+        "看 `exit_code` 是否为 0、`output` 是否有 `local-execute-ok`，再读 `warning` 确认执行位置。\n\n"
+        "源码入口 `extra.py → run_local_execute`。"
+    ),
+)
+# 学习怎么判断命令在哪台机器上运行。这里直接使用启动 FastAPI 的那台电脑。
+# 程序只执行预先写好的 printf，所以你不用传命令，也不用启动 Docker。
+# 对照 sandbox_execute 看 subprocess.run 启动了谁。即使两次输出相同，能访问的文件范围也不同。
 def run_local_execute():
     # 这里没有容器隔离，不接收外部传入的命令。
     result = subprocess.run(
@@ -89,46 +102,29 @@ class AsyncRequest(BaseModel):
     query: str = Field(min_length=1, max_length=2000)
 
 
-# 在 Swagger 里用 POST /async-subagent/run 进入下面的实验。
-@router.post("/async-subagent/run", summary="调用已部署的异步子 Agent")
-# 演示主 Agent 如何提交任务并拿到远程编号。
+@router.post(
+    "/async-subagent/run",
+    summary="任务交给远端后，主 AI 为什么不用等它做完？",
+    description=(
+        "本地 `task` 要等结论，后台任务可以先拿编号，稍后再查进度。\n\n"
+        "看 `submissions` 里的 `thread_id` 和 `run_id`。它们只能证明提交成功，进度用 task_id 在 /async-subagent/tasks/{task_id} 查。这个实验需要已部署的服务。\n\n"
+        "源码入口 `background.py → start_async_task`。"
+    ),
+)
+# 学习主任务如何把耗时的工作交出去，自己先返回。
+# 本地 task 要等子任务交回结论。下面的 start_async_task 只等远程服务确认收到任务。
+# thread_id 用来找远程会话，run_id 用来找这次执行。拿到两个编号时，研究工作可能还没完成。
 async def run_async_subagent(req: AsyncRequest):
-    # 选择远端运行哪个已经部署的图。
-    graph_id = os.getenv("DEEPAGENTS_ASYNC_GRAPH_ID")
-    # 读取接收任务的服务地址。
-    url = os.getenv("DEEPAGENTS_ASYNC_URL")
-    # 两个配置缺一就无法定位执行目标。
-    if not graph_id or not url:
-        # 尽早提示缺少的配置，避免白白调用模型。
-        raise HTTPException(status_code=503, detail="需配置已部署图的 DEEPAGENTS_ASYNC_GRAPH_ID 和 DEEPAGENTS_ASYNC_URL")
-    # 每次请求独立记录成功提交的任务。
+    # demo 加载沙箱工具时还没定义知识卡，等请求到达再加载后台助手。
+    from .background import management_tools, remote
+
+    # 未部署时先返回 503，避免花费模型额度。
+    remote()
     submissions = []
-
-    # 把提交能力开放给当前主模型。
-    @tool
-    # 每次调用创建一条新的远程任务。
-    async def start_background_task(description: str) -> dict[str, str]:
-        """提交一个独立的远端研究任务，立即拿到后台运行标识。"""
-        # 连接本次配置的服务端。
-        client = get_client(url=url)
-        # 为此次委派单独开一段远程会话。
-        thread = await client.threads.create()
-        # 在这段会话中提交任务，等待的是提交响应。
-        run = await client.runs.create(
-            thread["thread_id"], graph_id,
-            input={"messages": [{"role": "user", "content": description}]},
-        )
-        # 会话编号用于查历史，运行编号用于查这次执行。
-        submission = {"thread_id": thread["thread_id"], "run_id": run["run_id"]}
-        # 保存提交证据，方便接口调用者核对。
-        submissions.append(submission)
-        # 把两个编号交回模型，此时远程任务可能还没完成。
-        return submission
-
-    # 让主模型知道如何调用刚定义的提交工具。
+    # 给模型五个工具，和 Swagger 的五个任务接口共用执行逻辑。
     agent = build_learning_agent(
-        model=get_deepseek_model(), tools=[start_background_task],
-        system_prompt="把研究任务提交给 start_background_task，并汇报提交结果。",
+        model=get_deepseek_model(), tools=management_tools(submissions),
+        system_prompt="用 start_async_task 提交研究任务，汇报编号。只有用户要求时才查询、追加要求或取消。",
     )
     # 等待主 Agent 给出回复，后台工作可继续执行。
     result = await agent.ainvoke({"messages": [("user", req.query)]})

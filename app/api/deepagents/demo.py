@@ -133,9 +133,18 @@ def _text(content: Any) -> str:
     return content if isinstance(content, str) else str(content)
 
 
-# 在 Swagger 里用 POST /run 进入下面的实验。
-@router.post("/run", response_model=DemoResponse, summary="运行 DeepAgents 核心机制 Demo")
-# 跑完一次任务，再从对话中拼出 Swagger 展示的工具轨迹。
+@router.post(
+    "/run", response_model=DemoResponse,
+    summary="AI 怎么把一个大问题拆成几件小事？",
+    description=(
+        "让 AI 先列计划、找助手研究，再保存笔记，看看这几件事怎样接起来。\n\n"
+        "在 `tool_calls` 里找 `write_todos`、`task` 和文件读写记录，再对照 `todos` 和 `files`。模型可能只选其中几项。\n\n"
+        "源码入口 `demo.py → build_agent`。"
+    ),
+)
+# 学会追踪一次分工。用户只问了一次，为什么程序会接连调用好几个工具？
+# 模型先选工具，程序执行后把结果发回去。比如助手查完资料，主模型才能把结论写进笔记。
+# 先看 build_agent 给了模型哪些工具，再看下面怎样用调用 ID 把每个请求和结果配成一对。
 def run_demo(req: DemoRequest) -> DemoResponse:
     # 把运行期间抛出的服务错误转成 HTTP 响应。
     try:

@@ -103,9 +103,18 @@ def _content_text(content: Any) -> str:
     return str(content)
 
 
-# 在 Swagger 里用 POST /run 进入下面的实验。
-@router.post("/run", response_model=PiRunResponse, summary="运行 Pi Agent Loop Demo")
-# 一次 HTTP 请求启动一个新运行器，历史由会话对象跨请求保存。
+@router.post(
+    "/run", response_model=PiRunResponse,
+    summary="AI 要查资料时，程序怎样查完再让它回答？",
+    description=(
+        "看清一次提问为什么可能需要多次请求模型。\n\n"
+        "用 `tool_calls` 里的 `tool_call_id` 在 `session.active_branch` 中配对请求和结果。再看 `events` 里有没有下一轮 `turn_start`。\n\n"
+        "源码入口 `runtime.py → PiAgentRuntime.run`。"
+    ),
+)
+# 学习一次提问怎样变成多轮对话。比如 AI 先说要读文件，它什么时候才真的读到正文？
+# 看 runtime.py 的 PiAgentRuntime.run。程序先保存工具请求，再执行 read，把正文作为工具消息写回去。
+# 下一轮模型重新读取这段历史，才有依据总结文件。用 tool_call_id 可以找到配对的请求和结果。
 async def run_demo(req: PiRunRequest) -> PiRunResponse:
     # 在开始对话前先检查会话和模型是否可用。
     try:
@@ -167,17 +176,35 @@ async def run_demo(req: PiRunRequest) -> PiRunResponse:
     )
 
 
-# 在 Swagger 里用 GET /sessions/{session_id} 进入下面的实验。
-@router.get("/sessions/{session_id}", summary="查看 Session JSONL 树与当前分支")
-# 查看已保存的会话，无需请求模型。
+@router.get(
+    "/sessions/{session_id}",
+    summary="同一段对话有多个版本，下一轮会沿哪条聊？",
+    description=(
+        "找出当前这条对话是怎样从全部历史中挑出来的。\n\n"
+        "比较 `all_entries` 和 `active_branch`。后者只列当前路径，压缩过的旧消息还会在发给模型前换成摘要。\n\n"
+        "源码入口 `session.py → SessionStore.get_branch`。"
+    ),
+)
+# 学习程序怎么从一整棵会话树中选出当前正在聊的那条线。
+# 假设 A 后面分别接了 B 和 C。选中 C 时，get_branch 沿 parentId 往回找到 A，再把顺序翻回来。
+# 所以 all_entries 里有 A、B、C，active_branch 里只有 A、C。模型提问前还会单独处理摘要。
 def get_session(session_id: str) -> dict[str, Any]:
     # 返回整棵树、当前分支和末端编号。
     return _open_existing_session(session_id).describe()
 
 
-# 在 Swagger 里用 POST /sessions/{session_id}/branch 进入下面的实验。
-@router.post("/sessions/{session_id}/branch", summary="从历史 entry 创建新分支")
-# 先把阅读位置移回旧节点，下次提问才真正产生另一条路径。
+@router.post(
+    "/sessions/{session_id}/branch",
+    summary="回到上一条回答重新问，原来的对话会丢吗？",
+    description=(
+        "试试从同一条回答接着问两个不同的问题，保留两种走向。\n\n"
+        "切换后看 `entry_count` 不变。带原 `session_id` 再问一次，到 `all_entries` 里找两条 `parentId` 相同的提问。\n\n"
+        "源码入口 `session.py → SessionStore.branch`。"
+    ),
+)
+# 学习怎样保留旧答案，同时从同一个问题试出另一种走向。
+# 假设之前是 A 接 B。切回 A 时，branch 只改了当前位置 leaf_id，B 还在，记录总数也没变。
+# 下次带同一个 session_id 调用 /run，新提问才会接到 A 下面，和 B 成为两条不同的分支。
 def branch_session(session_id: str, req: PiBranchRequest) -> dict[str, Any]:
     # 只在用户指定的会话里寻找目标。
     session = _open_existing_session(session_id)
@@ -193,9 +220,18 @@ def branch_session(session_id: str, req: PiBranchRequest) -> dict[str, Any]:
     return session.describe()
 
 
-# 在 Swagger 里用 POST /sessions/{session_id}/compact 进入下面的实验。
-@router.post("/sessions/{session_id}/compact", summary="摘要旧历史并保留最近一轮")
-# 手动把旧轮次变成摘要，最近一次用户提问及其后续原样保留。
+@router.post(
+    "/sessions/{session_id}/compact",
+    summary="怎样把旧对话缩成摘要，又保留最后一轮原话？",
+    description=(
+        "理解压缩对话时，程序怎么知道哪些原话还要发给模型。\n\n"
+        "同一分支先提问两次。用 `first_kept_entry_id` 找到最后一次提问，再查 `all_entries`，旧记录还在。只有一轮时返回 409。\n\n"
+        "源码入口 `session.py → SessionStore.get_active_entries`。"
+    ),
+)
+# 学习怎样让模型少读旧消息，又保留最近一轮的原话。
+# 例如你问过两次，程序把第一次问答交给模型总结，用 first_kept_entry_id 标出第二次提问的位置。
+# 看 session.py 的 get_active_entries。下次发送摘要和保留的消息，原来的问答仍留在历史文件里。
 async def compact_session(session_id: str) -> dict[str, Any]:
     # 防止不小心给一个空会话生成摘要。
     session = _open_existing_session(session_id)

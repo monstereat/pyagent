@@ -12,6 +12,9 @@ from .quality import router as quality_router
 # 引入跨会话共享与子任务回写实验。
 from .patterns import router as patterns_router
 
+# 周报、权限、后台管理和缓存都可以在本机独立实验。
+from . import background, cache, complete, permissions
+
 # 将开始和恢复放在同一个 DeepAgents 分组。
 router.include_router(advanced_router)
 # 让 Swagger 可以单独测试命令和后台任务。
@@ -20,6 +23,12 @@ router.include_router(extra_router)
 router.include_router(quality_router)
 # 接入最后两个状态实验。
 router.include_router(patterns_router)
+
+# 统一挂在 /api/v1/deepagents 下，避免学习时切换分组。
+router.include_router(permissions.router)
+router.include_router(complete.router)
+router.include_router(background.router)
+router.include_router(cache.router)
 
 # 明确这个包只对外公开 router，其他实现留在模块内部。
 __all__ = ["router"]

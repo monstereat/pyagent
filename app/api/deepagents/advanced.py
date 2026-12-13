@@ -171,9 +171,18 @@ def _reply(result: dict, thread_id: str) -> dict:
             "output": structured.model_dump() if structured else None}
 
 
-# 在 Swagger 里用 POST /advanced/start 进入下面的实验。
-@router.post("/advanced/start", summary="技能、记忆、结构化输出与持久化断点")
-# 启动任务，遇到需要批准的操作就先返回给调用者。
+@router.post(
+    "/advanced/start",
+    summary="AI 写笔记前，程序怎么停下来等你同意？",
+    description=(
+        "先让 AI 把“等待确认”写进 `/notes/test.md`，观察它在哪里停下。\n\n"
+        "看到 `status` 为 `approval_required`，先核对 `interrupt` 里的路径和内容，再记下 `thread_id`。普通问答可能直接完成。\n\n"
+        "源码入口 `advanced.py → _note_write`。"
+    ),
+)
+# 学习 AI 怎么记住你的偏好，以及它准备写笔记时，程序怎样留给你一次反悔的机会。
+# LearningContext 在提问前加上偏好和技能目录。需要哪份技能说明，模型再用 read_file 读取。
+# 写入 /notes/ 前，_note_write 判断这次操作是否需要审批。SQLite 记住待执行的操作，接口先返回 thread_id。
 def start(req: AdvancedRequest):
     # 沿用指定线程，否则分配新编号，避免串到其他会话。
     thread_id = req.thread_id or str(uuid4())
@@ -192,9 +201,18 @@ def start(req: AdvancedRequest):
     return _reply(result, thread_id)
 
 
-# 在 Swagger 里用 POST /advanced/resume 进入下面的实验。
-@router.post("/advanced/resume", summary="批准或拒绝文件写入后恢复执行")
-# 从原检查点继续，避免重新让模型生成一次写入请求。
+@router.post(
+    "/advanced/resume",
+    summary="点了同意或拒绝后，AI 怎么接着刚才的任务做？",
+    description=(
+        "理解为什么第二个请求只传编号和决定，就能接着写上一份笔记。\n\n"
+        "核对笔记是否真的写入。任务完成时再看 `output.summary` 和 `output.concepts`。没有待审批操作时返回 409。\n\n"
+        "源码入口 `advanced.py → resume`。"
+    ),
+)
+# 学习怎么接着审批前的任务做，避免让 AI 再写一份内容不同的笔记。
+# 程序按 thread_id 找回当时准备好的路径和正文。Command 只把你的决定送回暂停处。
+# 同意才会执行这批写入。拒绝后模型仍能继续回答，所以还要检查笔记有没有真的写入。
 def resume(req: ResumeRequest):
     # 用原编号找到那次暂停，另限制本次允许推进的步数。
     config = {"configurable": {"thread_id": req.thread_id}, "recursion_limit": 80}

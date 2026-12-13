@@ -22,7 +22,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 6660 --reload --reload-dir app
 | 4 | `POST /runs/{session_id}/approval` | 批准和拒绝如何结束同一次调用？ |
 | 5 | `POST /runs/{session_id}/steer` | 追加的输入什么时候被取出？ |
 
-## 1. GET /plugins · 认识插件和服务
+## 1. GET /plugins · 插件写在前面，为什么反而最后才启动？
 
 无请求体。先在 `plugins` 找 `fake-llm-provider`，再在 `services` 找 `llm`。前者负责安装，后者是其他代码取用模型时使用的名字。同理，`session-jsonl` 提供 `sessions`，`one-shot-approval` 提供 `approval`。
 
@@ -30,7 +30,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 6660 --reload --reload-dir app
 
 在 [context.py](context.py) 的 `PluginManager.mount` 找答案。插件用 `inject` 声明需要哪些服务，依赖齐了才运行 `apply`。`provide` 注册服务，`require` 取得服务。想换模型，先找 `ModelPlugin`，不用从 HTTP 路由改起。
 
-## 2. POST /run · 找到尚未执行的写操作
+## 2. POST /run · 同一份报告，为什么能直接读数据，写文件却要等？
 
 ```json
 {
@@ -50,7 +50,7 @@ user/message → assistant/message → tool/call 读取销售数据
 
 **跟源码。** [demo.py](demo.py) 的 `run_demo` 获取 `agents` 服务。[runtime.py](runtime.py) 的 `AgentRegistry.run` 创建会话并投递输入，`AgentLoop.run` 先处理未完成的工具，再取输入或请求模型。`FakeLLM.complete` 依据已有工具结果固定走「读数据 → 写报告 → 回答」，改提示词也不会变成自由规划。
 
-## 3. GET /runs/{session_id} · 同一件事的两种视图
+## 3. GET /runs/{session_id} · 程序记了这么多步骤，哪些会发给 AI？
 
 填 S，无请求体。把下面三处放在一起看。
 
@@ -64,7 +64,7 @@ GET 返回会话详情。判断运行状态用上一步的 `status`，或从这�
 
 **跟源码。** [session.py](session.py) 的 `pending_tool_calls` 用调用与结果配对，`derive_messages` 筛选模型可见内容。当前实现把工具结果集中追加在消息列表末尾，阅读真实发生顺序以 `events[].seq` 为准。
 
-## 4. POST /runs/{session_id}/approval · 用两次运行做对照
+## 4. POST /runs/{session_id}/approval · 拒绝写文件后，为什么任务还能显示已完成？
 
 先确认待写内容，路径填 S。这里用一次授权。
 
@@ -89,7 +89,7 @@ GET 返回会话详情。判断运行状态用上一步的 `status`，或从这�
 
 **跟源码。** [tools.py](tools.py) 的 `ToolRuntime.execute` 先查工具和作用域，再经过 `tools/pre-execute` 的审批检查和只能拒绝的 guard，放行后才交给执行器。[events.py](events.py) 的 `waterfall` 允许处理器继续传递或提前返回。授权服务用调用 ID 在内存里查决定，即使用 `allowed-session` 或 `allowed-permanent`，也不能据此推断新调用会自动放行。
 
-## 5. POST /runs/{session_id}/steer · 给旧会话追加输入
+## 5. POST /runs/{session_id}/steer · 给旧任务补一句要求，程序什么时候会读到？
 
 建议用已经完成审批的 S，显式填写非空 `content`。
 
